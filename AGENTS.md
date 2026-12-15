@@ -14,4 +14,4 @@
    - 多个身份时，仅列出序号和脱敏后的组织名与用户名，确保同一组织的不同账号也能区分，仍无法区分则暂停。等用户回复序号后，执行 `dws auth status --profile <corpId:userId> --format json` 检查所选身份。未登录或已失效时重新登录并复查，确认所选身份已登录后执行 `uv run ddb init --profile <corpId:userId>`。
 5. 绑定成功后运行 `uv run ddb sync --days 7`。遇到身份不匹配立即停止，不重绑、不清库。
 6. 用 `uv run ddb search "你好"` 和 `uv run ddb stats` 验收，搜索输出留在本机。仅汇报是否成功、消息数、会话数、命中数及缺口数。无命中时由 Agent 在本机换词核验。
-7. 汇报后询问是否执行 `uv run ddb sync --full`，取得明确确认后才执行并复核统计。日常增量用 `uv run ddb sync`。按需用 `uv run ddb serve` 启动只读阅读器，仅访问 http://127.0.0.1:8765 。
+7. 汇报后询问用户是要按指定时间范围补齐（`--since YYYY-MM-DD` 或 `--days N`）还是执行全量历史备份（`--full`），未经确认不扩大范围、不跑全量；按用户明确回复的范围执行并复核统计（如需覆盖超过 50 个会话的引用/附件详情，可在非全量命令中按需提高 `--reconcile-limit`）。日常增量用 `uv run ddb sync`。按需用 `uv run ddb serve` 启动只读阅读器，仅访问 http://127.0.0.1:8765 。
