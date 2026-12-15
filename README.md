@@ -2,7 +2,7 @@
 
 个人钉钉聊天记录本地备份。用已授权的 `dws` 只读拉取消息，存进 SQLite，终端和本机网页都能搜索。附件仅保存元信息。无需前端构建、外部 CDN 或分词插件。
 
-## 复制给 Agent 的 10 行启动 Prompt
+## 复制给 Agent 的 11 行启动 Prompt
 
 适用于 Codex、Antigravity、WorkBuddy 等能操作本机终端的 Agent。
 
@@ -12,12 +12,15 @@
 先建议目录名 dingtalk-backup，等我手动建好空目录并提供完整路径。
 把仓库和 data/archive.sqlite 都放在这个目录内，检查是否有环境变量重定向。
 自动检测并安装缺失的 uv、Python 3.11+、Node.js/npm 和 dws。
-检查 dws auth status --format json，不要展示账号、密钥或原始输出。
-若未登录，请暂停，让我自行运行 dws auth login 扫码，多账号先确认。
-先用 uv run ddb init 绑定，再用 uv run ddb sync --days 7 试跑。
+全程由你执行所有命令，不要让我打开终端或输入任何 dws 或其他命令。
+先检查已保存账号与登录态，未登录或已失效时由你运行 dws auth login 弹出浏览器让我扫码，无法弹窗时改用 --device 发我授权链接和验证码。
+仅 1 个身份直接绑定，多个身份时列出编号和可区分的脱敏组织名与用户名，等我回复选择后校验登录并自动绑定。严禁输出 token、密钥或原始 JSON。
+绑定成功后用 uv run ddb sync --days 7 试跑。
 用 uv run ddb search 和 stats 验收，只汇报数量和缺口，等我确认是否全量。
 未经确认不跑全量，严禁改代码、发消息、上传归档或展示聊天正文。
 ```
+
+使用 AI Agent 时只需复制上方 Prompt，**全程无需手动打开终端或输入命令**。以下安装和使用步骤仅供手动操作时参考。
 
 ## 手动安装
 
