@@ -1,4 +1,4 @@
-"""Only auth status and five read commands. Never echo subprocess output."""
+"""Only auth status and read commands. Never echo subprocess output."""
 import json
 import os
 import shutil
@@ -12,6 +12,12 @@ class DwsError(RuntimeError):
     def __init__(self, code, message=""):
         self.code = code
         super().__init__(message or code)
+
+
+def _is_entitlement_error(text):
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return isinstance(text, str) and ("消息搜索权益" in text or "search_entitlement" in text.lower())
 
 
 @dataclass
@@ -38,6 +44,17 @@ def _objects(rows):
 
 def _cid(row):
     return row.get("openConversationId") or row.get("conversationId")
+
+
+def _directory_items(rows):
+    items = []
+    for row in _objects(rows):
+        cid = _cid(row)
+        name = row.get("conversationName") or row.get("name") or row.get("title") or ""
+        if not cid or not isinstance(cid, str) or not isinstance(name, str):
+            raise DwsError("invalid_envelope")
+        items.append((cid, name))
+    return items
 
 
 def _message(raw, cid, kind, title):
@@ -84,6 +101,8 @@ class DWSClient:
                 raise DwsError("client_timeout") from exc
             except OSError as exc:
                 raise DwsError("process_error", "无法启动 dws，请检查安装和路径") from exc
+            if result.returncode and any(_is_entitlement_error(s) for s in (result.stdout, result.stderr)):
+                raise DwsError("search_entitlement_required", "当前账号暂无跨会话历史消息搜索权益")
             try:
                 obj = json.loads(result.stdout or result.stderr)
             except ValueError as exc:
@@ -94,32 +113,40 @@ class DWSClient:
             has_error = isinstance(error, dict) or bool(error)
             partial = (result.returncode == 7 or obj.get("outcome") == "partial_failure"
                        or (result.returncode != 0 and not has_error
-                           and any(isinstance(obj.get(k), list) and obj[k] for k in ("messages", "conversations"))))
-            if (not result.returncode and not partial and not has_error
-                    and obj.get("success") is not False and obj.get("ok") is not False
-                    and obj.get("outcome") not in ("error", "failure")):
-                return obj, False
+                           and any(isinstance(obj.get(k), list) and obj[k]
+                                   for k in ("messages", "conversations", "groups"))))
             try:
                 err = json.loads(result.stderr or b"{}")
             except ValueError:
                 err = {}
             payloads = [item for item in (obj, err) if isinstance(item, dict)]
-            payloads += [x["error"] for x in payloads if isinstance(x.get("error"), dict)]
-            retry = any(x.get("retryable") is True or any(
-                str(x.get(k)).lower() == "upstream_execution_timeout"
-                for k in ("code", "errorCode", "reason", "server_error_code")) for x in payloads)
+            fields = ("error", "message", "errorMessage", "error_message", "reason",
+                      "code", "errorCode", "error_code", "server_error_code")
+            for payload in payloads:
+                if isinstance(payload.get("error"), dict):
+                    payloads.append(payload["error"])
+                if any(_is_entitlement_error(payload.get(k)) for k in fields):
+                    raise DwsError("search_entitlement_required", "当前账号暂无跨会话历史消息搜索权益")
+            is_timeout = any(str(x.get(k)).lower() == "upstream_execution_timeout"
+                             for x in payloads for k in fields)
+            retry = is_timeout or any(x.get("retryable") is True for x in payloads)
+            if (not result.returncode and not partial and not has_error and not retry
+                    and obj.get("success") is not False and obj.get("ok") is not False
+                    and obj.get("outcome") not in ("error", "failure")):
+                return obj, False
             if retry and attempt < 2:
                 time.sleep((2, 5)[attempt])
                 continue
             if partial and allow_partial:
                 return obj, True
+            if retry:
+                raise DwsError("upstream_execution_timeout" if is_timeout else "retryable_error")
             data = obj.get("data", obj)
-            if args[0] == "auth" and not retry:
+            if args[0] == "auth":
                 if isinstance(data, dict) and data.get("authenticated") is False:
                     return obj, False
                 raise DwsError("profile_unauthenticated", "无法确认登录状态，请先执行 dws auth login")
-            raise DwsError("upstream_execution_timeout" if retry else
-                           "partial_failure" if partial else f"dws_exit_{result.returncode}")
+            raise DwsError("partial_failure" if partial else f"dws_exit_{result.returncode}")
 
     def get_auth_status(self, profile=None):
         obj, _ = self._request(["auth", "status"], profile=profile)
@@ -143,7 +170,7 @@ class DWSClient:
             raise DwsError("profile_mismatch", "登录身份与归档不符")
         self.profile = bound_profile
 
-    def fetch_list_all(self, start_str, end_str, cursor="0", limit=100, page_limit=500):
+    def fetch_list_all(self, start_str, end_str, cursor="0", limit=100, page_limit=100):
         args = ["chat", "message", "list-all", "--start", start_str, "--end", end_str,
                 "--page-all", "--limit", str(limit), "--page-limit", str(page_limit)]
         if cursor and cursor != "0":
@@ -184,12 +211,7 @@ class DWSClient:
 
     def _directory(self, args):
         obj, partial = self._request(["chat", *args], allow_partial=True)
-        items = []
-        for row in _objects(obj.get("conversations")):
-            name = row.get("conversationName") or row.get("name") or row.get("title") or ""
-            if not _cid(row) or not isinstance(_cid(row), str) or not isinstance(name, str):
-                raise DwsError("invalid_envelope")
-            items.append((_cid(row), name))
+        items = _directory_items(obj.get("conversations"))
         return items, not (partial or obj.get("complete") is False or
                            any(obj.get(k) for k in ("partial", "truncated", "hasMore", "failures")))
 
@@ -200,7 +222,15 @@ class DWSClient:
     def fetch_unread_chats(self):
         return self._directory(["+unread-chats"])
 
-    def fetch_chat_messages(self, cid, start_iso, end_iso, kind="group", peer_id=None, page_limit=500, title=""):
+    def fetch_my_groups(self, limit=200, page_limit=50):
+        obj, partial = self._request(["chat", "+my-groups", "--page-all", "--limit", str(limit),
+                                      "--page-limit", str(page_limit)], allow_partial=True)
+        items = _directory_items(obj.get("groups", obj.get("conversations")))
+        complete = (not partial and obj.get("complete") is True and obj.get("hasMore") is False
+                    and not obj.get("partial") and not obj.get("truncated") and not obj.get("failures"))
+        return [(cid, name, "group") for cid, name in items], complete
+
+    def fetch_chat_messages(self, cid, start_iso, end_iso, kind="group", peer_id=None, page_limit=100, title=""):
         def fetch(flag, value):
             return self._request(["chat", "+chat-messages", flag, value, "--start", start_iso,
                                   "--end", end_iso, "--order", "asc", "--page-all",
@@ -209,7 +239,8 @@ class DWSClient:
         try:
             obj, partial = fetch("--group", cid)
         except DwsError as exc:
-            if kind != "direct" or not peer_id or exc.code in ("unsafe_batch_argument", "upstream_execution_timeout"):
+            if kind != "direct" or not peer_id or exc.code in (
+                    "unsafe_batch_argument", "client_timeout", "upstream_execution_timeout", "retryable_error"):
                 raise
             obj, partial = fetch("--open-dingtalk-id", peer_id)
         messages = [_message(m, cid, kind, title) for m in _objects(obj.get("messages"))]

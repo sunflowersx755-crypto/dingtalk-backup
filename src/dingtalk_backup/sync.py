@@ -12,7 +12,9 @@ from .normalizer import SHANGHAI, parse_time
 
 HISTORY_START = datetime(2015, 1, 1, tzinfo=SHANGHAI)
 OVERLAP = 5 * 60
-WINDOW = 90 * 86400
+CROSS_WINDOW = 30 * 86400
+CONV_WINDOW = 90 * 86400
+WINDOW = CROSS_WINDOW
 MAX_PAGES = 100
 _FAILURES = (RuntimeError, ValueError, TypeError, KeyError, OverflowError, OSError)
 
@@ -67,6 +69,11 @@ def _watermark(conn, key):
     return row[0] if row else None
 
 
+def _advance(conn, key, stop):
+    conn.execute("INSERT INTO sync_watermarks VALUES (?,?) ON CONFLICT(key) "
+                 "DO UPDATE SET value=max(value,excluded.value)", (key, stop))
+
+
 def _check_range(floor, scan, target, stop):
     if (floor is not None and stop < floor) or (target is not None and scan is not None and target > scan):
         raise ValueError("同步范围与已有水位不连续，请直接运行 ddb sync 衔接增量或调整范围")
@@ -80,9 +87,12 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
     else:
         low, high = "cross_floor", "cross_scan"
     floor, scan = _watermark(conn, low), _watermark(conn, high)
+    window = CONV_WINDOW if conversation else CROSS_WINDOW
     if conversation:
         _check_range(floor, scan, target, stop)
     identity = config.self_name, config.self_sender_ids
+    timeout_splits = 0
+    probing = probe_read = False
 
     def fetch(a, b, cursor="0"):
         if conversation:
@@ -92,18 +102,33 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
         return client.fetch_list_all(_dt(a).strftime("%Y-%m-%d %H:%M:%S"),
                                      _dt(b).strftime("%Y-%m-%d %H:%M:%S"), cursor=cursor)
 
+    def split(a, b, backwards):
+        mid = (a + b) // 2
+        parts = [(a, mid), (mid, b)]
+        for left, right in reversed(parts) if backwards else parts:
+            piece(left, right, backwards)
+
     def piece(a, b, backwards):
+        nonlocal timeout_splits, probe_read
         if not conversation:
             progress(f"跨会话 {_dt(a):%Y-%m-%d %H:%M:%S} → {_dt(b):%Y-%m-%d %H:%M:%S}")
-        page = fetch(a, b)
+        try:
+            page = fetch(a, b)
+        except DwsError as exc:
+            if (exc.code in ("client_timeout", "upstream_execution_timeout")
+                    and timeout_splits < 20 and b - a >= 120):
+                timeout_splits += 1
+                progress("请求超时，自动二分缩窗重试")
+            elif (not conversation and backwards and exc.code == "search_entitlement_required"
+                  and b - a > 86400):
+                progress("缩小跨会话窗口，定位消息搜索权益边界")
+            else:
+                raise
+            return split(a, b, backwards)
         if not page.complete and b - a > 1:
             if conversation and not page.has_more:
                 raise DwsError("incomplete_conversation")
-            mid = (a + b) // 2
-            parts = [(a, mid), (mid, b)]
-            for left, right in reversed(parts) if backwards else parts:
-                piece(left, right, backwards)
-            return
+            return split(a, b, backwards)
         seen = {"0"}
         with conn:
             count = 0
@@ -123,29 +148,50 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
                     raise DwsError("cursor_not_exhausted")
                 seen.add(cursor)
                 page = fetch(a, b, cursor)
-            conn.execute("INSERT INTO sync_watermarks VALUES (?,?) ON CONFLICT(key) "
-                         "DO UPDATE SET value=min(value,excluded.value)", (low, a))
-            conn.execute("INSERT INTO sync_watermarks VALUES (?,?) ON CONFLICT(key) "
-                         "DO UPDATE SET value=max(value,excluded.value)", (high, b))
+            if probing:
+                probe_read = True
+            else:
+                conn.execute("INSERT INTO sync_watermarks VALUES (?,?) ON CONFLICT(key) "
+                             "DO UPDATE SET value=min(value,excluded.value)", (low, a))
+                _advance(conn, high, b)
             conn.execute("UPDATE sync_runs SET fetched=fetched+? WHERE id=?", (count, run_id))
+
+    def backfill(lower, right):
+        while right > lower:
+            left = max(lower, right - window)
+            piece(left, right, True)
+            right = left
 
     scope = high if conversation else "cross"
     start = target if target is not None else max(floor, scan - OVERLAP)
     try:
-        # Start at the newest edge so even an interrupted first full sync is resumable.
-        right = stop if floor is None else floor
-        while target is not None and right > target:
-            left = max(target, right - WINDOW)
-            piece(left, right, True)
-            right = left
         if scan is not None and (scan < stop or (target is None and scan == stop)):
             left = max(start, scan - OVERLAP)
-            while left < stop:
-                right = min(stop, left + WINDOW)
-                piece(left, right, False)
-                left = right
+            try:
+                while left < stop:
+                    right = min(stop, left + window)
+                    piece(left, right, False)
+                    left = right
+            except DwsError as exc:
+                if conversation or scan == stop or exc.code != "search_entitlement_required":
+                    raise
+                # A readable suffix cannot bridge the gap at the old continuous watermark.
+                start = scan
+                probing = True
+                recent = _watermark(conn, "recent_scan") or scan
+                backfill(max(scan, recent - OVERLAP), stop)
+                raise
+            if not conversation:
+                with conn:
+                    conn.execute("DELETE FROM sync_watermarks WHERE key='recent_scan' AND value<=?", (stop,))
+        if target is not None:
+            backfill(target, stop if floor is None else floor)
     except _FAILURES as exc:
-        _gap(conn, scope, run_id, getattr(exc, "code", type(exc).__name__), start, stop)
+        code = getattr(exc, "code", type(exc).__name__)
+        _gap(conn, scope, run_id, code, start, stop)
+        if probe_read and code == "search_entitlement_required":
+            with conn:
+                _advance(conn, "recent_scan", stop)
         if not conversation:
             raise
         return False
@@ -185,6 +231,7 @@ def _discover(conn, client, start, stop, run_id, progress, active):
     sources = [
         ("recent", lambda: client.fetch_recent_conversations(_dt(start).isoformat(), _dt(stop).isoformat())),
         ("directory", client.fetch_conversation_list),
+        ("groups", client.fetch_my_groups),
         ("unread", client.fetch_unread_chats),
     ]
     for scope, fetch in sources:
@@ -205,7 +252,7 @@ def _discover(conn, client, start, stop, run_id, progress, active):
                     else:
                         db.remember(conn, *row)
                         cid = row[0]
-                    if active is not None and (scope != "directory" or cid not in known):
+                    if active is not None and (scope not in ("directory", "groups") or cid not in known):
                         active.add(cid)
             note = "" if complete else "partial_failure"
         except _FAILURES as exc:
@@ -237,23 +284,36 @@ def run_sync(config, *, days=None, since=None, full=False, end=None, reconcile_l
         if db.get_meta(conn, "bound_profile") != config.bound_profile:
             raise ValueError("配置与归档绑定身份不一致")
         scan = _watermark(conn, "cross_scan")
-        if scan is None and target is None:
-            raise ValueError("首次同步请先用 --days 7 试跑，或指定 --since / --full")
         if target is not None or end is not None:
             _check_range(_watermark(conn, "cross_floor"), scan, target, stop)
-        if target is None and stop < scan:
-            raise ValueError("结束时间早于已有水位")
+        cross_target = target
+        if target is None:
+            reference = scan if scan is not None else _watermark(conn, "conv_scan")
+            if reference is None:
+                raise ValueError("首次同步请先用 --days 7 试跑，或指定 --since / --full")
+            if stop < reference:
+                raise ValueError("结束时间早于已有水位")
+            if scan is None:
+                cross_target = max(int(HISTORY_START.timestamp()), reference - OVERLAP)
         client.verify_profile(config.bound_profile)
         with conn:
             db.ensure_gap_end(conn)
             run_id = conn.execute("INSERT INTO sync_runs DEFAULT VALUES").lastrowid
         try:
             active = set() if reconcile_limit > 0 and not cross_only else None
-            _scan(conn, client, config, target, stop, run_id, progress, active=active)
+            try:
+                _scan(conn, client, config, cross_target, stop, run_id, progress, active=active)
+            except DwsError as exc:
+                if cross_only or exc.code != "search_entitlement_required":
+                    raise
+                progress("已触及跨会话消息搜索权益边界，已记录缺口，将通过群列表与会话目录逐会话补齐历史")
             if not cross_only:
-                recent = max(stop - 7 * 86400, _watermark(conn, "cross_floor"))
-                if target is not None:
-                    recent = max(recent, target)
+                recent = stop - 7 * 86400
+                floor = _watermark(conn, "cross_floor")
+                if floor is not None:
+                    recent = max(recent, floor)
+                if cross_target is not None:
+                    recent = max(recent, cross_target)
                 _discover(conn, client, recent, stop, run_id, progress, active)
                 if active is not None:
                     active.update(r[0] for r in conn.execute(
@@ -269,13 +329,15 @@ def run_sync(config, *, days=None, since=None, full=False, end=None, reconcile_l
                     cid = conv["cid"]
                     start = target
                     if start is None and _watermark(conn, "conv:" + cid) is None:
-                        start = recent
+                        start = cross_target if cross_target is not None else recent
                     if not _scan(conn, client, config, start, stop, run_id, progress, conv):
                         progress(f"会话 {i} 未完成，已记录缺口")
         finally:
             with conn:
                 conn.execute("UPDATE sync_runs SET finished_at=CURRENT_TIMESTAMP WHERE id=?", (run_id,))
         with conn:
+            if not cross_only:
+                _advance(conn, "conv_scan", stop)
             conn.execute("UPDATE sync_runs SET complete=NOT EXISTS(SELECT 1 FROM sync_gaps) WHERE id=?", (run_id,))
         stats = db.get_stats(conn)
         progress(f"归档 {stats['messages']} 条，待处理缺口 {stats['sync_gaps']} 个")

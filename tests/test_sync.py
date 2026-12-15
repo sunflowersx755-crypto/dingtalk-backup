@@ -29,6 +29,7 @@ def archive(tmp_path):
     client.fetch_list_all.return_value = Page([], True)
     client.fetch_recent_conversations.return_value = ([], True)
     client.fetch_conversation_list.return_value = ([], True)
+    client.fetch_my_groups.return_value = ([], True)
     client.fetch_unread_chats.return_value = ([], True)
     client.fetch_chat_messages.return_value = Page([], True)
     return sync.run_init(Config(tmp_path), client=client), client
@@ -100,7 +101,7 @@ def test_dual_track_history_forward_and_increment(archive):
     assert result["messages"] == result["attachments"] == 4
     assert result["cross_floor"] == sync.HISTORY_START.timestamp()
     assert result["cross_scan"] == parse_time("2015-04-21").timestamp()
-    assert client.fetch_list_all.call_args.args[0] == "2015-04-19 23:55:00"
+    assert client.fetch_list_all.call_args_list[1].args[0] == "2015-04-19 23:55:00"
     with db.open_ro(cfg.db_path) as conn:
         assert len(db.search_messages(conn, "详情")) == 4
         for cid in ("cross", "recent", "list", "unread"):
@@ -121,7 +122,8 @@ def test_failed_slice_resume(archive):
         assert db.get_stats(conn)["last_run"]["complete"] == 0
     client.fetch_list_all.side_effect = None
     stats = sync.run_sync(cfg, full=True, end=STOP, client=client)
-    assert client.fetch_list_all.call_count == 3
+    assert client.fetch_list_all.call_count == 5
+    assert client.fetch_list_all.call_args_list[2].args == client.fetch_list_all.call_args_list[1].args
     assert stats["sync_gaps"] == 0
 
 
@@ -145,7 +147,9 @@ def test_explicit_range_stays_within_both_edges(archive):
     result = sync.run_sync(cfg, since="2015-03-01", end="2015-04-13", client=client)
     assert result["cross_scan"] == trial["cross_scan"]
     assert result["cross_floor"] == parse_time("2015-03-01").timestamp()
-    assert client.fetch_list_all.call_args.args == ("2015-03-01 00:00:00", "2015-04-13 00:00:00")
+    assert [call.args for call in client.fetch_list_all.call_args_list[1:]] == [
+        ("2015-03-14 00:00:00", "2015-04-13 00:00:00"),
+        ("2015-03-01 00:00:00", "2015-03-14 00:00:00")]
     client.reset_mock()
     sync.run_sync(cfg, since="2015-03-10", end="2015-04-01", client=client)
     client.fetch_list_all.assert_not_called()
@@ -167,6 +171,199 @@ def test_disjoint_conversation_does_not_jump_watermark(archive):
     client.fetch_chat_messages.assert_not_called()
     with db.open_ro(cfg.db_path) as conn:
         assert sync._watermark(conn, "conv:demo") == parse_time(STOP).timestamp()
+
+
+@pytest.mark.parametrize("code", ["client_timeout", "upstream_execution_timeout"])
+@pytest.mark.parametrize("forward", [False, True])
+def test_timeout_bisects_both_tracks(archive, code, forward):
+    cfg, client = archive
+    client.fetch_my_groups.return_value = ([("g", "", "group")], True)
+    if forward:
+        sync.run_sync(cfg, days=1, end="2015-04-19", client=client)
+        client.reset_mock()
+    for fetch, prefix in [(client.fetch_list_all, "cross"), (client.fetch_chat_messages, "conv")]:
+        fetch.side_effect = [DwsError(code)] + [
+            Page([Message(dict(messageId=prefix + str(i), time=STOP), "g")], True) for i in range(2)]
+    lines = []
+    stats = sync.run_sync(cfg, days=None if forward else 1, end=STOP, client=client, progress=lines.append)
+    assert stats["messages"] == 4 and stats["sync_gaps"] == 0
+    assert sum("缩窗" in line for line in lines) == 2
+    for fetch in (client.fetch_list_all, client.fetch_chat_messages):
+        whole, first, second = [tuple(map(parse_time, call.args[-2:])) for call in fetch.call_args_list]
+        left, right = (first, second) if forward else (second, first)
+        assert (left[0], right[1]) == whole
+        assert left[1] == right[0] == whole[0] + (whole[1] - whole[0]) / 2
+    with db.open_ro(cfg.db_path) as conn:
+        assert sync._watermark(conn, "conv_floor:g") == stats["cross_floor"]
+        assert sync._watermark(conn, "conv:g") == stats["cross_scan"] == parse_time(STOP).timestamp()
+
+
+def test_full_resumes_forward_before_history_wall(archive):
+    cfg, client = archive
+    sync.run_sync(cfg, days=7, end=STOP, client=client)
+    client.reset_mock()
+
+    def cross(a, b, cursor):
+        if a < "2015-04-13":
+            raise DwsError("search_entitlement_required")
+        return Page([Message(dict(messageId="new", time="2015-04-29"), "new")], True)
+
+    client.fetch_list_all.side_effect = cross
+    stats = sync.run_sync(cfg, full=True, end="2015-04-30", client=client)
+    assert client.fetch_list_all.call_args_list[0].args == ("2015-04-19 23:55:00", "2015-04-30 00:00:00")
+    assert stats["cross_scan"] == parse_time("2015-04-30").timestamp()
+    assert stats["cross_floor"] == parse_time("2015-04-13").timestamp()
+    assert stats["messages"] == stats["sync_gaps"] == 1
+
+
+def test_entitlement_boundary_and_full_resume(archive):
+    cfg, client = archive
+    sync.run_sync(cfg, days=15, end=STOP, client=client)
+    boundary = parse_time(STOP).timestamp() - 90 * 86400
+
+    def cross(a, b, cursor):
+        if parse_time(a).timestamp() < boundary:
+            raise DwsError("search_entitlement_required")
+        return Page([Message(dict(messageId=a, time=a), "direct", "direct")], True)
+
+    def detail(cid, start, end, **options):
+        if start.startswith("2015-01-01"):
+            return Page([Message(dict(messageId="old", time="2015-01-02"), cid)], True)
+        return Page([], True)
+
+    client.fetch_list_all.side_effect = cross
+    client.fetch_my_groups.return_value = ([("g", "示例群", "group")], True)
+    client.fetch_chat_messages.side_effect = detail
+    lines = []
+    stats = sync.run_sync(cfg, full=True, end=STOP, client=client, progress=lines.append)
+    assert stats["cross_floor"] == boundary and stats["sync_gaps"] == 1
+    assert stats["messages"] == 5 and not stats["last_run"]["complete"]
+    assert any("权益边界" in line and "逐会话" in line for line in lines)
+    a, b = map(parse_time, client.fetch_list_all.call_args.args)
+    assert b.timestamp() == boundary and (b - a).total_seconds() <= 86400
+    with db.open_ro(cfg.db_path) as conn:
+        assert tuple(conn.execute("SELECT scope,note FROM sync_gaps").fetchone()) == (
+            "cross", "search_entitlement_required")
+        assert {r[0] for r in conn.execute("SELECT cid FROM messages WHERE mid='old'")} == {"direct", "g"}
+        assert tuple(conn.execute("SELECT title,kind,peer_id FROM conversations WHERE cid='g'").fetchone()) == (
+            "示例群", "group", "")
+        for cid in ("direct", "g"):
+            assert sync._watermark(conn, "conv_floor:" + cid) == sync.HISTORY_START.timestamp()
+
+    client.reset_mock()
+    client.fetch_my_groups.return_value = ([("new", "", "group")], True)
+    client.fetch_chat_messages.side_effect = [Page([], True), DwsError("interrupted")]
+    assert sync.run_sync(cfg, full=True, end=STOP, client=client)["sync_gaps"] == 2
+    assert parse_time(client.fetch_list_all.call_args_list[0].args[1]).timestamp() == boundary
+    client.fetch_chat_messages.reset_mock()
+    client.fetch_chat_messages.side_effect = detail
+    stats = sync.run_sync(cfg, full=True, end=STOP, client=client)
+    client.fetch_chat_messages.assert_called_once()
+    cid, start, end = client.fetch_chat_messages.call_args.args
+    assert cid == "new" and parse_time(start) == sync.HISTORY_START and parse_time(end).timestamp() == boundary
+    assert stats["messages"] == 6 and stats["sync_gaps"] == 1
+
+
+@pytest.mark.parametrize("days, recent", [(None, "2015-04-13"), (2, "2015-04-18")])
+def test_no_cross_floor_still_discovers_and_backfills(archive, days, recent):
+    cfg, client = archive
+    client.fetch_list_all.side_effect = DwsError("search_entitlement_required")
+    client.fetch_conversation_list.return_value = ([("old", "")], True)
+    client.fetch_chat_messages.return_value = Page([Message(dict(messageId="m", time=STOP), "old")], True)
+    stats = sync.run_sync(cfg, full=days is None, days=days, end=STOP, client=client)
+    assert stats.get("cross_floor") is None and stats["messages"] == stats["sync_gaps"] == 1
+    assert client.fetch_recent_conversations.call_args.args[0].startswith(recent)
+    assert client.fetch_chat_messages.call_args.args[1].startswith("2015-01-01" if days is None else recent)
+
+
+def test_daily_sync_after_conversation_only_bootstrap(archive):
+    cfg, client = archive
+    client.fetch_list_all.side_effect = DwsError("search_entitlement_required")
+    client.fetch_conversation_list.return_value = ([("g", "")], True)
+    sync.run_sync(cfg, days=7, end=STOP, client=client)
+    with pytest.raises(ValueError, match="早于"):
+        sync.run_sync(cfg, end="2015-04-19", client=client)
+    for i, end in enumerate(("2015-04-21", "2015-04-22"), 1):
+        client.reset_mock()
+        client.fetch_chat_messages.return_value = Page([Message(dict(messageId=end, time=end), "g")], True)
+        stats = sync.run_sync(cfg, end=end, client=client)
+        assert stats["messages"] == i and stats["sync_gaps"] == 1
+        expected = parse_time(end).timestamp() - 86400 - sync.OVERLAP
+        for fetch in (client.fetch_list_all, client.fetch_chat_messages, client.fetch_recent_conversations):
+            assert parse_time(fetch.call_args_list[0].args[-2]).timestamp() == expected
+        with db.open_ro(cfg.db_path) as conn:
+            assert sync._watermark(conn, "conv_scan") == parse_time(end).timestamp()
+            assert sync._watermark(conn, "cross_scan") is None
+    client.fetch_list_all.side_effect = None
+    stats = sync.run_sync(cfg, end="2015-04-23", client=client)
+    assert stats["cross_scan"] == parse_time("2015-04-23").timestamp()
+    assert stats["sync_gaps"] == 1  # Earlier history is still missing.
+
+
+def test_stale_cross_scan_probes_recent_until_entitlement_returns(archive):
+    cfg, client = archive
+    initial = sync.run_sync(cfg, days=7, end=STOP, client=client)
+    with db.open_rw(cfg.db_path) as conn:
+        db.remember(conn, "cold")
+
+    def cross(a, b, cursor):
+        if parse_time(a).timestamp() < stop - 90 * 86400:
+            raise DwsError("search_entitlement_required")
+        messages = [Message(dict(messageId=end, time=b), "active")] if b.startswith(end) else []
+        return Page(messages, True)
+
+    client.fetch_list_all.side_effect = cross
+    for i, end in enumerate(("2015-09-01", "2015-09-02"), 1):
+        stop = parse_time(end).timestamp()
+        client.reset_mock()
+        stats = sync.run_sync(cfg, end=end, reconcile_limit=1, client=client)
+        calls = client.fetch_list_all.call_args_list
+        assert calls[0].args[0] == "2015-04-19 23:55:00"
+        assert calls[1].args[1].startswith(end)
+        if i == 2:
+            assert len(calls) == 2 and calls[1].args[0] == "2015-08-31 23:55:00"
+        assert stats["messages"] == i and stats["sync_gaps"] == 1
+        assert client.fetch_chat_messages.call_args.args[0] == "active"
+        assert stats["cross_scan"] == initial["cross_scan"] and stats["cross_floor"] == initial["cross_floor"]
+        with db.open_ro(cfg.db_path) as conn:
+            assert sync._watermark(conn, "recent_scan") == stop
+            gap = conn.execute("SELECT note,target_start,target_end FROM sync_gaps WHERE scope='cross'").fetchone()
+            assert tuple(gap) == ("search_entitlement_required", initial["cross_scan"], stop)
+
+    client.fetch_list_all.side_effect = None
+    stats = sync.run_sync(cfg, end="2015-09-03", client=client)
+    assert stats["cross_scan"] == parse_time("2015-09-03").timestamp() and stats["sync_gaps"] == 0
+    with db.open_ro(cfg.db_path) as conn:
+        assert sync._watermark(conn, "recent_scan") is None
+
+
+def test_entitlement_cross_only_and_forward(archive):
+    cfg, client = archive
+    client.fetch_list_all.side_effect = DwsError("search_entitlement_required")
+    with pytest.raises(DwsError, match="search_entitlement_required"):
+        sync.run_sync(cfg, cross_only=True, days=1, end=STOP, client=client)
+    client.fetch_my_groups.assert_not_called()
+    with db.open_ro(cfg.db_path) as conn:
+        assert sync._watermark(conn, "conv_scan") is None
+    client.fetch_list_all.side_effect = None
+    sync.run_sync(cfg, days=1, end=STOP, client=client)
+    client.reset_mock()
+    client.fetch_list_all.side_effect = DwsError("search_entitlement_required")
+    assert sync.run_sync(cfg, end="2015-04-24", client=client)["sync_gaps"] == 1
+    assert client.fetch_list_all.call_args_list[1].args == ("2015-04-20 00:00:00", "2015-04-24 00:00:00")
+    client.fetch_my_groups.assert_called_once()
+
+
+def test_group_gap_isolated_and_retried(archive):
+    cfg, client = archive
+    client.fetch_my_groups.side_effect = [DwsError("unavailable"), ([("g", "", "group")], False), ([], True)]
+    client.fetch_unread_chats.return_value = ([("unread", "")], True)
+    for note in ("unavailable", "partial_failure"):
+        assert sync.run_sync(cfg, days=1, end=STOP, client=client)["sync_gaps"] == 1
+        with db.open_ro(cfg.db_path) as conn:
+            assert tuple(conn.execute("SELECT scope,note FROM sync_gaps").fetchone()) == ("groups", note)
+    assert [call.args[0] for call in client.fetch_chat_messages.call_args_list] == ["unread", "g"]
+    assert sync.run_sync(cfg, days=1, end=STOP, client=client)["sync_gaps"] == 0
 
 
 def test_bisect_then_cursor(archive):
@@ -337,6 +534,100 @@ def test_native_preferred(tmp_path):
     native.parent.mkdir(parents=True)
     native.touch()
     assert DWSClient(Config(tmp_path, dws_bin=str(shim))).bin == str(native)
+
+
+@pytest.mark.parametrize("obj, err", [
+    ({}, {"error": {"message": "当前用户暂无消息搜索权益", "retryable": True}}),
+    ({"reason": "NO_SEARCH_ENTITLEMENT"}, {}),
+    ({"error": {"code": "search_entitlement"}}, {}),
+    ({}, {"errorCode": "no_search_entitlement"}),
+    ({}, {"error": {"error": {"server_error_code": "search_entitlement_required"}}}),
+])
+def test_entitlement_error_is_sanitized(archive, monkeypatch, obj, err):
+    run = Mock(return_value=proc(obj, 1, err | {"debug": "never-echo"}))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(DwsError) as caught:
+        DWSClient(archive[0]).fetch_list_all("a", "b")
+    run.assert_called_once()
+    assert caught.value.code == "search_entitlement_required"
+    assert str(caught.value) == "当前账号暂无跨会话历史消息搜索权益"
+
+
+@pytest.mark.parametrize("response", [
+    proc({"error": "search_entitlement_required", "debug": "never-echo"}),
+    proc({"error": "当前用户暂无消息搜索权益", "debug": "never-echo"}),
+    subprocess.CompletedProcess([], 1, b"", "消息搜索权益 never-echo".encode()),
+    subprocess.CompletedProcess([], 1, b"SEARCH_ENTITLEMENT_REQUIRED never-echo", b""),
+])
+def test_entitlement_text_falls_back_without_echo(archive, monkeypatch, response):
+    cfg, client = archive
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=response))
+    client.fetch_list_all = DWSClient(cfg).fetch_list_all
+    with pytest.raises(DwsError) as caught:
+        client.fetch_list_all("a", "b")
+    assert caught.value.code == "search_entitlement_required"
+    assert str(caught.value) == "当前账号暂无跨会话历史消息搜索权益"
+    lines = []
+    assert sync.run_sync(cfg, days=1, end=STOP, client=client, progress=lines.append)["sync_gaps"] == 1
+    client.fetch_my_groups.assert_called_once()
+    assert "never-echo" not in "".join(lines)
+    with db.open_ro(cfg.db_path) as conn:
+        assert conn.execute("SELECT note FROM sync_gaps").fetchone()[0] == "search_entitlement_required"
+
+
+def test_partial_groups_keep_rows_and_gap(archive, monkeypatch):
+    cfg, client = archive
+    payload = dict(groups=[dict(conversationId="g")], complete=True, hasMore=False, partial=True)
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=proc(payload)))
+    client.fetch_my_groups = DWSClient(cfg).fetch_my_groups
+    for end in (STOP, "2015-04-21"):
+        assert sync.run_sync(cfg, days=1, end=end, client=client)["sync_gaps"] == 1
+        with db.open_ro(cfg.db_path) as conn:
+            assert tuple(conn.execute("SELECT scope,note FROM sync_gaps").fetchone()) == ("groups", "partial_failure")
+            assert conn.execute("SELECT kind FROM conversations WHERE cid='g'").fetchone()[0] == "group"
+
+
+def test_my_groups_parsing_and_partial(archive, monkeypatch):
+    rows = [dict(conversationId="g", name="示例群", type="group")]
+    payload = dict(groups=rows, complete=True, hasMore=False)
+    run = Mock(side_effect=[proc(payload), proc(dict(conversations=rows, complete=True, hasMore=False)),
+                            proc(payload | {"complete": False}), proc(payload, 7), proc(payload, 1),
+                            proc(payload | {"hasMore": True}), proc(payload | {"truncated": True}),
+                            proc(payload | {"failures": [{}]})])
+    monkeypatch.setattr(subprocess, "run", run)
+    client = DWSClient(archive[0])
+    for complete in [True, True, False, False, False, False, False, False]:
+        assert client.fetch_my_groups() == ([("g", "示例群", "group")], complete)
+    assert run.call_args.args[0][1:8] == ["chat", "+my-groups", "--page-all", "--limit", "200", "--page-limit", "50"]
+
+
+def test_rate_limit_retries_without_splitting(archive, monkeypatch):
+    cfg, client = archive
+    run = Mock(return_value=proc({}, 1, {"error": {"code": "rate_limited", "retryable": True}}))
+    monkeypatch.setattr(subprocess, "run", run)
+    client.fetch_list_all = DWSClient(cfg).fetch_list_all
+    with pytest.raises(DwsError, match="retryable_error"):
+        sync.run_sync(cfg, days=1, end=STOP, client=client)
+    assert run.call_count == 3
+
+
+def test_timeout_split_budget_and_minimum_window(archive):
+    cfg, client = archive
+    client.fetch_list_all.side_effect = DwsError("client_timeout")
+    with pytest.raises(DwsError, match="client_timeout"):
+        sync.run_sync(cfg, since="2015-04-19 23:58:00", end=STOP, client=client)
+    assert client.fetch_list_all.call_count == 2  # 120s -> 60s, no smaller.
+
+    def slow(a, b, cursor):
+        if (parse_time(b) - parse_time(a)).total_seconds() > 600:
+            raise DwsError("upstream_execution_timeout")
+        return Page([], True)
+
+    client.fetch_list_all.side_effect = slow
+    lines = []
+    with pytest.raises(DwsError, match="upstream_execution_timeout"):
+        sync.run_sync(cfg, days=1, end=STOP, client=client, progress=lines.append)
+    assert sum("缩窗" in line for line in lines) == 20
 
 
 def test_timeout_capped(archive, monkeypatch):
