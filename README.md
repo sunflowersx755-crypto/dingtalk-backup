@@ -9,7 +9,7 @@
 ```text
 请在本机部署个人钉钉备份工具，遵守仓库内 AGENTS.md。
 仓库地址 https://github.com/sunflowersx755-crypto/dingtalk-backup
-先建议目录名 dingtalk-backup，等我手动建好空目录并提供完整路径。
+先探测本机可用盘符并直接给我推荐 2-3 个安装路径选项（优先非系统盘根目录如 D:\dingtalk-backup，避开云盘同步目录），我点选或回复确认后由你直接新建空目录。
 把仓库和 data/archive.sqlite 都放在这个目录内，检查是否有环境变量重定向。
 自动检测并安装缺失的 uv、Python 3.11+、Node.js/npm 和 dws。
 全程由你执行所有命令，不要让我打开终端或输入任何 dws 或其他命令。
@@ -20,11 +20,11 @@
 未经确认不扩大范围或跑全量，严禁改代码、发消息、上传归档或展示聊天正文。
 ```
 
-使用 AI Agent 时只需复制上方 Prompt，**全程无需手动打开终端或输入命令**。以下安装和使用步骤仅供手动操作时参考。
+将上方 Prompt 发给 Agent，选好安装路径后由 Agent 自动检查并创建目录，**无需手动建目录、复制路径或输入命令**。以下步骤供命令行用户参考。
 
 ## 手动安装
 
-需要 Git、Node.js（含 npm）、uv、带 SQLite FTS5 的 Python 3.11 或更高版本。以下示例安装 Python 3.12，已有兼容版本可跳过。先准备空目录，在其中打开终端。
+需要 Git、Node.js（含 npm）、uv、带 SQLite FTS5 的 Python 3.11 或更高版本。以下示例安装 Python 3.12，已有兼容版本可跳过。首次手动安装时，请避开桌面和云盘同步目录，在本地准备一个空目录并在其中打开终端。
 
 **Windows PowerShell**
 

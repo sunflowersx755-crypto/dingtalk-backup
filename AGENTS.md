@@ -2,9 +2,12 @@
 
 适用于代用户安装和试跑本仓库的 Agent。只在本机操作，严禁修改代码、向钉钉发消息、上传资料、展示聊天正文或输出 token、密钥及原始认证响应。
 
-**所有终端命令全程由 Agent 执行，不要要求用户自行打开终端输入任何 `dws` 或脚本命令。** 用户只需建空目录并提供路径、在授权页扫码确认、回复选择或确认。
+**所有终端命令全程由 Agent 执行，不要要求用户自行打开终端输入任何 `dws` 或脚本命令。** 用户只需确认安装目录选项、在授权页扫码确认、回复选择或确认。
 
-1. 建议目录名 `dingtalk-backup`。请用户手动创建一个空目录并提供完整路径，收到路径后检查目录为空。不得自行选择其他位置、删除已有文件或覆盖现有归档。
+1. 先只读探测本机可用盘符与常见目录，直接推荐 2–3 个安装路径。支持交互选项时弹出单选卡片，否则展示编号列表。
+   - Windows 优先推荐非系统盘根目录下的 `D:\dingtalk-backup`、`E:\dingtalk-backup` 等路径。没有额外数据盘时，推荐用户个人目录下的 `dingtalk-backup` 或 `C:\dingtalk-backup`。
+   - macOS/Linux 推荐 `~/dingtalk-backup`、`~/Projects/dingtalk-backup` 等个人目录。所有平台均避开桌面及 OneDrive、iCloud 等云盘同步目录，防止 SQLite WAL 冲突。
+   - 等用户点选、回复编号、授权盘符或提供自定义路径后，由 Agent 自动检查目标路径。仅指定盘符时，使用该盘根目录下的 `dingtalk-backup`。路径不存在则新建，确认目录为空后继续。若目录非空（含隐藏文件）或路径已被文件占用，立即停止并请用户另选路径。严禁擅自更换位置、删除已有文件或覆盖现有归档。
 2. 在该目录执行 `git clone https://github.com/sunflowersx755-crypto/dingtalk-backup .`。后续始终以该目录为工作目录。核实 `DDB_ROOT` 等环境变量，避免继承其他项目的路径或身份。仓库、配置及 `data/archive.sqlite` 必须留在此目录内。
 3. 检测 Git、uv、Python 3.11+（含 FTS5）、Node.js/npm 和 dws。按 README 对应平台命令自动安装缺失项，包括 `uv python install 3.12` 和 `npm install -g dingtalk-workspace-cli`。执行 `uv sync`，验证 `uv run ddb --help`。
 4. 登录并绑定。若沙箱阻止读取本机登录态或启动浏览器，切换到可访问本机环境和浏览器的执行方式。严禁展示 token、密钥或原始 JSON。
