@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>钉钉 · 本地归档</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <strong><span class="logo" aria-hidden="true">▤</span> 聊天归档</strong>
+    <label class="search"><span aria-hidden="true">⌕</span><input type="search" id="query" maxlength="256" placeholder="搜索全部消息" aria-label="搜索全部消息"><kbd>/</kbd></label>
+    <button id="status">归档状态</button><button id="theme" aria-label="切换主题">◐</button>
+  </header>
+  <aside>
+    <div class="bar"><b id="caption">会话</b><small id="count"></small></div>
+    <input type="search" id="filter" placeholder="筛选会话" aria-label="筛选会话">
+    <nav id="list" aria-label="会话或搜索结果"></nav>
+  </aside>
+  <main>
+    <div class="bar">
+      <button id="back">‹ 列表</button><h1 id="title">本地归档</h1>
+      <select id="dates" aria-label="按日期定位"><option value="">最新消息</option></select>
+    </div>
+    <section id="flow" aria-label="聊天记录" tabindex="0">
+      <button id="older" hidden>↑ 更早消息</button>
+      <div id="messages"></div>
+      <button id="newer" hidden>更新消息 ↓</button>
+    </section>
+    <footer><span id="notice" role="status"></span><span>仅本机 · 只读</span></footer>
+  </main>
+  <dialog id="modal"><div class="bar"><b>归档状态</b><button id="close">关闭</button></div><dl id="details"></dl></dialog>
+</body>
+</html>

@@ -1,0 +1,101 @@
+# dingtalk-backup
+
+个人钉钉聊天记录本地备份。用已授权的 `dws` 只读拉取消息，存进 SQLite，终端和本机网页都能搜索。附件仅保存元信息。无需前端构建、外部 CDN 或分词插件。
+
+## 复制给 Agent 的 10 行启动 Prompt
+
+适用于 Codex、Antigravity、WorkBuddy 等能操作本机终端的 Agent。
+
+```text
+请在本机部署个人钉钉备份工具，遵守仓库内 AGENTS.md。
+仓库地址 https://github.com/sunflowersx755-crypto/dingtalk-backup
+先建议目录名 dingtalk-backup，等我手动建好空目录并提供完整路径。
+把仓库和 data/archive.sqlite 都放在这个目录内，检查是否有环境变量重定向。
+自动检测并安装缺失的 uv、Python 3.11+、Node.js/npm 和 dws。
+检查 dws auth status --format json，不要展示账号、密钥或原始输出。
+若未登录，请暂停，让我自行运行 dws auth login 扫码，多账号先确认。
+先用 uv run ddb init 绑定，再用 uv run ddb sync --days 7 试跑。
+用 uv run ddb search 和 stats 验收，只汇报数量和缺口，等我确认是否全量。
+未经确认不跑全量，严禁改代码、发消息、上传归档或展示聊天正文。
+```
+
+## 手动安装
+
+需要 Git、Node.js（含 npm）、uv、带 SQLite FTS5 的 Python 3.11 或更高版本。以下示例安装 Python 3.12，已有兼容版本可跳过。先准备空目录，在其中打开终端。
+
+**Windows PowerShell**
+
+```powershell
+winget install --id astral-sh.uv -e
+winget install --id OpenJS.NodeJS.LTS -e
+# 重新打开终端，回到该目录
+uv python install 3.12
+npm install -g dingtalk-workspace-cli
+```
+
+**macOS**（使用 Homebrew）
+
+```sh
+brew install uv node
+uv python install 3.12
+npm install -g dingtalk-workspace-cli
+```
+
+**Linux**（Debian / Ubuntu 示例）
+
+```sh
+sudo apt-get install nodejs npm
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# 重新打开终端，回到该目录
+uv python install 3.12
+npm install -g dingtalk-workspace-cli
+```
+
+**所有平台**均在目标空目录执行以下命令。已有仓库时只需在项目根目录执行 `uv sync`。
+
+```sh
+git clone https://github.com/sunflowersx755-crypto/dingtalk-backup .
+uv sync
+```
+
+## 五步使用
+
+1. **登录并绑定**。自行运行 `dws auth login` 扫码。多账号先用 `dws profile list` 确认，可在 init 后加 `--profile` 指定。绑定成功后会生成 `config.toml` 和 `data/archive.sqlite`。
+
+   ```sh
+   dws auth login
+   uv run ddb init
+   ```
+
+2. **先试最近 7 天**。首次必须提供 `--days`、`--since` 或 `--full` 之一。也可以用 `--since 2025-01-01` 或带时区的 ISO 时间。无时区按 UTC+8 解析。
+
+   ```sh
+   uv run ddb sync --days 7
+   ```
+
+3. **本机验收**。将关键词换成自己记得的词。中文按字匹配连续短语，英文支持前缀和下划线。也能搜发送者、引用、转发及文件名。检查消息数和 `sync_gaps`，无命中时换词或核实时间范围。
+
+   ```sh
+   uv run ddb search "你好"
+   uv run ddb stats
+   ```
+
+4. **按需补历史**。确认试跑结果后再执行全量。起点为 2015 年 1 月 1 日，实际范围受账号权限、上游留存及可发现会话限制。全量可能耗时较长，中断后重跑同一命令续传。
+
+   ```sh
+   uv run ddb sync --full
+   ```
+
+5. **阅读**。打开 [本机阅读器](http://127.0.0.1:8765)，按 `/` 搜索，点击结果跳到上下文，右上方选日期。用 Ctrl+C 停止服务。
+
+   ```sh
+   uv run ddb serve
+   ```
+
+日常在项目目录运行 `uv run ddb sync`。跨会话扫描会回看 5 分钟，逐会话对账补齐详情。全量默认对账所有已发现会话，其余每次最多 50 个，可用 `--reconcile-limit` 调整。仅跨会话扫描用 `--cross-only`，会跳过详情补齐。遇到缺口请用原范围重试。水位只表示对应接口已完成的时间片，不能证明上游保存了所有消息。
+
+## 隐私和配置
+
+- 仅处理自己有权限备份的内容。数据库含原始消息和标识，配置含本机账号绑定，两者均为明文。请使用受保护的本地目录，勿上传、共享或提交。本机其他进程也可能访问阅读器，请勿转发端口。
+- 每个目录仅绑定一个账号。使用其他账号时另建空目录。可选配置见 `config.example.toml`。优先级为命令行、`DDB_*` 环境变量、`config.toml`、默认值。根目录默认当前目录，可用 `DDB_ROOT` 或 `ddb --root` 指定。其他变量对应大写配置键，例如 `DDB_PORT`、`DDB_DWS_BIN`、`DDB_SELF_SENDER_IDS`（逗号分隔）。
+- 开发验证用 `uv run pytest -v`，测试只用临时归档和模拟响应。

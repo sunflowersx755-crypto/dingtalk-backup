@@ -1,0 +1,7 @@
+# 在项目目录执行 uv run ddb init 自动生成 config.toml。
+# bound_profile = "demo-corp:demo-user"
+# self_name = ""
+# self_sender_ids = ["demo-user"]
+# host = "127.0.0.1"
+# port = 8765
+# dws_bin = "dws"

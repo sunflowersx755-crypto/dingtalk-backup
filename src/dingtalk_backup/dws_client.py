@@ -1,0 +1,225 @@
+"""Only auth status and five read commands. Never echo subprocess output."""
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class DwsError(RuntimeError):
+    def __init__(self, code, message=""):
+        self.code = code
+        super().__init__(message or code)
+
+
+@dataclass
+class Message:
+    raw: dict
+    cid: str
+    kind: str = "unknown"
+    title: str = ""
+
+
+@dataclass
+class Page:
+    messages: list[Message]
+    complete: bool
+    next_cursor: str = ""
+    has_more: bool = False
+
+
+def _objects(rows):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise DwsError("invalid_envelope")
+    return rows
+
+
+def _cid(row):
+    return row.get("openConversationId") or row.get("conversationId")
+
+
+def _message(raw, cid, kind, title):
+    cid = _cid(raw) or cid
+    if not isinstance(cid, str) or not cid:
+        raise DwsError("missing_conversation")
+    if isinstance(raw.get("singleChat"), bool):
+        kind = "direct" if raw["singleChat"] else "group"
+    return Message(raw, cid, kind, raw.get("conversationTitle") or title or "")
+
+
+def _native_bin(binary):
+    path = Path(shutil.which(binary) or binary)
+    if os.name == "nt" and path.name.lower() == "dws.cmd":
+        exe = path.parent / "node_modules/dingtalk-workspace-cli/vendor/dws.exe"
+        if exe.is_file():
+            return str(exe)
+    return str(path)
+
+
+class DWSClient:
+    def __init__(self, config, profile=None):
+        self.root = config.root
+        self.bin = _native_bin(config.dws_bin)
+        self.profile = profile or config.bound_profile
+
+    def _request(self, args, *, profile=None, allow_partial=False):
+        if args[0] == "chat":
+            profile = self.profile
+            if not profile:
+                raise DwsError("profile_missing")
+        argv = [self.bin, *args, "--format", "json"]
+        if profile:
+            argv.extend(["--profile", profile])
+        if self.bin.lower().endswith((".cmd", ".bat")):
+            if any(c in arg for arg in argv[1:] for c in '\r\n"&|<>^%!()'):
+                raise DwsError("unsafe_batch_argument", "批处理参数不安全，请使用 dws.exe")
+        for attempt in range(3):
+            try:
+                result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                        cwd=self.root, timeout=180,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.TimeoutExpired as exc:
+                raise DwsError("client_timeout") from exc
+            except OSError as exc:
+                raise DwsError("process_error", "无法启动 dws，请检查安装和路径") from exc
+            try:
+                obj = json.loads(result.stdout or result.stderr)
+            except ValueError as exc:
+                raise DwsError("invalid_json") from exc
+            if not isinstance(obj, dict):
+                raise DwsError("invalid_envelope")
+            error = obj.get("error")
+            has_error = isinstance(error, dict) or bool(error)
+            partial = (result.returncode == 7 or obj.get("outcome") == "partial_failure"
+                       or (result.returncode != 0 and not has_error
+                           and any(isinstance(obj.get(k), list) and obj[k] for k in ("messages", "conversations"))))
+            if (not result.returncode and not partial and not has_error
+                    and obj.get("success") is not False and obj.get("ok") is not False
+                    and obj.get("outcome") not in ("error", "failure")):
+                return obj, False
+            try:
+                err = json.loads(result.stderr or b"{}")
+            except ValueError:
+                err = {}
+            payloads = [item for item in (obj, err) if isinstance(item, dict)]
+            payloads += [x["error"] for x in payloads if isinstance(x.get("error"), dict)]
+            retry = any(x.get("retryable") is True or any(
+                str(x.get(k)).lower() == "upstream_execution_timeout"
+                for k in ("code", "errorCode", "reason", "server_error_code")) for x in payloads)
+            if retry and attempt < 2:
+                time.sleep((2, 5)[attempt])
+                continue
+            if partial and allow_partial:
+                return obj, True
+            data = obj.get("data", obj)
+            if args[0] == "auth" and not retry:
+                if isinstance(data, dict) and data.get("authenticated") is False:
+                    return obj, False
+                raise DwsError("profile_unauthenticated", "无法确认登录状态，请先执行 dws auth login")
+            raise DwsError("upstream_execution_timeout" if retry else
+                           "partial_failure" if partial else f"dws_exit_{result.returncode}")
+
+    def get_auth_status(self, profile=None):
+        obj, _ = self._request(["auth", "status"], profile=profile)
+        data = obj.get("data", obj)
+        if not isinstance(data, dict):
+            raise DwsError("invalid_envelope")
+        status = {key: str(data.get(key) or "") for key in ("corp_id", "corp_name", "user_id", "user_name")}
+        status["authenticated"] = data.get("authenticated") is True
+        status["profile"] = data.get("profile") or profile or (
+            f"{status['corp_id']}:{status['user_id']}" if status["corp_id"] and status["user_id"] else "")
+        return status
+
+    def verify_profile(self, bound_profile):
+        if not bound_profile:
+            raise DwsError("profile_missing", "请先运行 ddb init")
+        status = self.get_auth_status(bound_profile)
+        if not status["authenticated"]:
+            raise DwsError("profile_unauthenticated", "请先执行 dws auth login")
+        if (not status["corp_id"] or not status["user_id"]
+                or bound_profile != f"{status['corp_id']}:{status['user_id']}"):
+            raise DwsError("profile_mismatch", "登录身份与归档不符")
+        self.profile = bound_profile
+
+    def fetch_list_all(self, start_str, end_str, cursor="0", limit=100, page_limit=500):
+        args = ["chat", "message", "list-all", "--start", start_str, "--end", end_str,
+                "--page-all", "--limit", str(limit), "--page-limit", str(page_limit)]
+        if cursor and cursor != "0":
+            args += ["--cursor", cursor]
+        obj, _ = self._request(args)
+        paging, result = obj.get("paging"), obj.get("result")
+        if obj.get("success") is not True or not isinstance(paging, dict) or not isinstance(result, dict):
+            raise DwsError("invalid_envelope")
+        messages = []
+        for bucket in _objects(result.get("conversationMessagesList")):
+            single = bucket.get("singleChat")
+            kind = ("direct" if single else "group") if isinstance(single, bool) else "unknown"
+            messages.extend(_message(m, _cid(bucket), kind, bucket.get("title"))
+                            for m in _objects(bucket.get("messages")))
+        complete = (paging.get("sourceExhausted") is True and paging.get("truncated") is False
+                    and paging.get("hasMore") is False and result.get("hasMore") is False)
+        return Page(messages, complete, str(result.get("nextCursor") or paging.get("lastCursor") or ""),
+                    paging.get("hasMore") is True or result.get("hasMore") is True)
+
+    def fetch_recent_conversations(self, start_iso, end_iso):
+        obj, partial = self._request(["chat", "+recent-conversations", "--start", start_iso, "--end",
+                                      end_iso, "--limit", "100", "--page-limit", "500"], allow_partial=True)
+        data = obj.get("data")
+        if not isinstance(data, dict):
+            raise DwsError("invalid_envelope")
+        rows = data.get("succeeded", data.get("conversations", [])) if partial else data.get("conversations")
+        if isinstance(rows, dict):
+            rows = rows.get("conversations")
+        items = [c for row in _objects(rows) for c in _objects(row.get("conversations", [row]))]
+        if any(not _cid(c) for c in items):
+            raise DwsError("missing_conversation")
+        meta = obj.get("meta")
+        pagination = meta.get("pagination") if isinstance(meta, dict) else None
+        complete = (not partial and obj.get("ok") is True and obj.get("outcome") == "success"
+                    and data.get("complete") is True
+                    and isinstance(pagination, dict) and pagination.get("endpoint_exhausted") is True)
+        return items, complete
+
+    def _directory(self, args):
+        obj, partial = self._request(["chat", *args], allow_partial=True)
+        items = []
+        for row in _objects(obj.get("conversations")):
+            name = row.get("conversationName") or row.get("name") or row.get("title") or ""
+            if not _cid(row) or not isinstance(_cid(row), str) or not isinstance(name, str):
+                raise DwsError("invalid_envelope")
+            items.append((_cid(row), name))
+        return items, not (partial or obj.get("complete") is False or
+                           any(obj.get(k) for k in ("partial", "truncated", "hasMore", "failures")))
+
+    def fetch_conversation_list(self, limit=100, page_limit=50):
+        return self._directory(["+conversation-list", "--page-all", "--limit", str(limit),
+                                "--page-limit", str(page_limit)])
+
+    def fetch_unread_chats(self):
+        return self._directory(["+unread-chats"])
+
+    def fetch_chat_messages(self, cid, start_iso, end_iso, kind="group", peer_id=None, page_limit=500, title=""):
+        def fetch(flag, value):
+            return self._request(["chat", "+chat-messages", flag, value, "--start", start_iso,
+                                  "--end", end_iso, "--order", "asc", "--page-all",
+                                  "--page-limit", str(page_limit)], allow_partial=True)
+
+        try:
+            obj, partial = fetch("--group", cid)
+        except DwsError as exc:
+            if kind != "direct" or not peer_id or exc.code in ("unsafe_batch_argument", "upstream_execution_timeout"):
+                raise
+            obj, partial = fetch("--open-dingtalk-id", peer_id)
+        messages = [_message(m, cid, kind, title) for m in _objects(obj.get("messages"))]
+        if any(m.cid != cid for m in messages):
+            raise DwsError("unexpected_conversation")
+        exhausted = all(obj.get(k) is False for k in ("partial", "truncated", "hasMore"))
+        failures, count = obj.get("failures"), obj.get("failedCount")
+        ok = not partial and obj.get("complete") is True and count == 0 and not failures
+        reactions_only = (obj.get("paginationKnown") is True and obj.get("stopReason") in ("source_complete", "range_end")
+                          and isinstance(failures, list) and count == len(failures) and count > 0
+                          and all(isinstance(f, dict) and f.get("stage") == "reaction" for f in failures))
+        return Page(messages, exhausted and type(count) is int and (ok or reactions_only),
+                    has_more=obj.get("truncated") is True or obj.get("hasMore") is True)
