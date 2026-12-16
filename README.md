@@ -2,7 +2,7 @@
 
 个人钉钉聊天记录本地备份。用已授权的 `dws` 只读拉取消息，存进 SQLite，终端和本机网页都能搜索。附件仅保存元信息。无需前端构建、外部 CDN 或分词插件。
 
-## 复制给 Agent 的 11 行启动 Prompt
+## 复制给 Agent 的启动 Prompt
 
 适用于 Codex、Antigravity、WorkBuddy 等能操作本机终端的 Agent。
 
@@ -17,6 +17,7 @@
 仅 1 个身份直接绑定，多个身份时列出编号和可区分的脱敏组织名与用户名，等我回复选择后校验登录并自动绑定。严禁输出 token、密钥或原始 JSON。
 绑定成功后用 uv run ddb sync --days 7 试跑。
 用 uv run ddb search 和 stats 验收，只汇报数量和缺口，询问我按指定范围（--since/--days）补齐还是全量（--full）。
+验收完成后告诉我目录内 总控面板.cmd（Windows 双击）或 uv run ddb gui 的使用方式，方便我控制后台阅读器与手动增量同步。
 未经确认不扩大范围或跑全量，严禁改代码、发消息、上传归档或展示聊天正文。
 ```
 
