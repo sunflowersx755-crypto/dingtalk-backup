@@ -1,3 +1,4 @@
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -50,8 +51,11 @@ def create_app(config):
     app.mount("/static", StaticFiles(directory=STATIC))
 
     @read("/api/health")
-    def health():
-        return {"ok": config.db_path.is_file()}
+    def health(response: Response):
+        if "DDB_PANEL_LAUNCH_ID" in os.environ:
+            response.headers["X-DDB-Launch-Id"] = os.environ["DDB_PANEL_LAUNCH_ID"]
+        return {"ok": config.db_path.is_file(), "service": "dingtalk_backup",
+                "pid": os.getpid(), "archive_id": config.archive_id}
 
     @read("/api/status")
     def status():

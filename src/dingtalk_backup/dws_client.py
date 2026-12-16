@@ -17,7 +17,8 @@ class DwsError(RuntimeError):
 def _is_entitlement_error(text):
     if isinstance(text, bytes):
         text = text.decode("utf-8", errors="replace")
-    return isinstance(text, str) and ("消息搜索权益" in text or "search_entitlement" in text.lower())
+    return isinstance(text, str) and any(code in text.lower() for code in (
+        "消息搜索权益", "search_entitlement", "searchrightsdenied"))
 
 
 @dataclass

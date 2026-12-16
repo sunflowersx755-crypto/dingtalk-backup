@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +35,10 @@ class Config:
     @property
     def db_path(self):
         return self.root / "data" / "archive.sqlite"
+
+    @property
+    def archive_id(self):
+        return hashlib.sha256(str(self.db_path.resolve()).encode("utf-8")).hexdigest()[:12]
 
     @property
     def lock_path(self):

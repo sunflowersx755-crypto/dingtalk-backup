@@ -1,11 +1,81 @@
 import argparse
 import json
+import os
+import secrets
+import socket
 import sqlite3
 import sys
+import tempfile
+import threading
+from contextlib import suppress
+from pathlib import Path
 
 from .config import load_config
 from .db import get_stats, open_ro, search_messages
 from .sync import run_init, run_sync
+
+
+def serve_managed(app, config):
+    import uvicorn
+
+    host = "::1" if config.host == "::1" else "127.0.0.1"
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=config.port,
+                                           access_log=False, proxy_headers=False))
+    launch_id = os.environ["DDB_PANEL_LAUNCH_ID"]
+    token = secrets.token_hex(32)
+    path = config.db_path.with_name(".reader.json")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        path.parent.chmod(0o700)
+
+    def listen():
+        try:
+            # A socket stop can exit while this thread is still waiting on stdin.
+            if sys.stdin.buffer.raw.readline(32).rstrip(b"\r\n") == b"detach":
+                with open(os.devnull, "wb") as sink:
+                    for stream in (sys.stdout, sys.stderr):
+                        os.dup2(sink.fileno(), stream.fileno())
+                return
+        except OSError:
+            pass
+        server.should_exit = True
+
+    def control():
+        while not server.should_exit:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn, suppress(OSError):
+                conn.settimeout(0.5)
+                with conn.makefile("rb") as stream:
+                    line = stream.readline(65)
+                if line.endswith(b"\n") and secrets.compare_digest(line[:-1], token.encode()):
+                    server.should_exit = True
+
+    # Claim the HTTP port before replacing a running reader's credentials.
+    family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+    with socket.create_server((host, config.port), family=family) as web, \
+            socket.create_server((host, 0), family=family) as listener:
+        info = dict(archive_id=config.archive_id, launch_id=launch_id, control_host=host,
+                    control_port=listener.getsockname()[1], control_token=token, pid=os.getpid())
+        temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+        try:
+            with temp:
+                if os.name == "posix":
+                    os.chmod(temp.name, 0o600)
+                json.dump(info, temp)
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        try:
+            threading.Thread(target=control, daemon=True).start()
+            threading.Thread(target=listen, daemon=True).start()
+            server.run(sockets=[web])
+        finally:
+            with suppress(OSError, ValueError, AttributeError, RecursionError):
+                if json.loads(path.read_text("utf-8")).get("launch_id") == launch_id:
+                    path.unlink()
 
 
 def main():
@@ -30,6 +100,7 @@ def main():
     search.add_argument("--cid")
     search.add_argument("--limit", type=int, default=30)
     commands.add_parser("stats", help="显示归档统计")
+    commands.add_parser("gui", help="打开桌面控制面板")
     serve = commands.add_parser("serve", help="打开本机只读服务")
     serve.add_argument("--host", choices=["127.0.0.1", "localhost", "::1"])
     serve.add_argument("--port", type=int)
@@ -44,13 +115,20 @@ def main():
             run_sync(config, days=args.days, since=args.since, full=args.full, end=args.end,
                      reconcile_limit=args.reconcile_limit, cross_only=args.cross_only,
                      progress=lambda line: print(line, file=sys.stderr, flush=True))
+        elif args.command == "gui":
+            from . import gui
+            return gui.main(config)
         elif not config.db_path.is_file():
             raise ValueError("请先运行 ddb init")
         elif args.command == "serve":
             import uvicorn
             from .web.app import create_app
-            host = "::1" if config.host == "::1" else "127.0.0.1"
-            uvicorn.run(create_app(config), host=host, port=config.port, access_log=False, proxy_headers=False)
+            app = create_app(config)
+            if "DDB_PANEL_LAUNCH_ID" in os.environ:
+                serve_managed(app, config)
+            else:
+                host = "::1" if config.host == "::1" else "127.0.0.1"
+                uvicorn.run(app, host=host, port=config.port, access_log=False, proxy_headers=False)
         else:
             with open_ro(config.db_path) as conn:
                 if args.command == "stats":
@@ -67,3 +145,7 @@ def main():
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

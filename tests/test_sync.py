@@ -554,6 +554,7 @@ def test_entitlement_error_is_sanitized(archive, monkeypatch, obj, err):
 
 
 @pytest.mark.parametrize("response", [
+    subprocess.CompletedProcess([], 1, b"", b"SearchRightsDenied"),
     proc({"error": "search_entitlement_required", "debug": "never-echo"}),
     proc({"error": "当前用户暂无消息搜索权益", "debug": "never-echo"}),
     subprocess.CompletedProcess([], 1, b"", "消息搜索权益 never-echo".encode()),
