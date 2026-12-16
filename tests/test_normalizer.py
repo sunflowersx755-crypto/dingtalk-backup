@@ -44,3 +44,14 @@ def test_reactions_deduplicate():
 def test_missing_id():
     with pytest.raises(ValueError):
         normalize({})
+
+
+@pytest.mark.parametrize("noise", ["注意：如需下载使用dws chat message download-media命令下载",
+                                    "注意: 如需下载使用 DWS chat download"])
+def test_strip_download_prompt(noise):
+    msg = normalize({"text": "保留\n" + noise + "\n下一行", "quotedMessage": {"text": "引用\n" + noise},
+                     "forwarded": [{"text": noise}]}, cid="c", mid="m", tm="2026-01-01")
+    assert msg["clean_text"] == "保留\n下一行"
+    assert msg["quote_text"] == "引用" and not msg["forward_text"]
+    assert msg["has_quote"] and not any(msg[k] for k in ("has_media", "has_forward", "has_reactions"))
+    assert "dws" not in msg["search_tokens"]

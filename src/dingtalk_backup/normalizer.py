@@ -130,6 +130,23 @@ def parse_time(value):
     return dt.astimezone(SHANGHAI) if dt.tzinfo else dt.replace(tzinfo=SHANGHAI)
 
 
+def clean(value, contacts_map=None):
+    text = re.sub(r"\[图片消息\]\s*[（(]\s*mediaId\s*=[^)）]*[)）]", "[图片]", _readable(value), flags=re.I)
+    text = re.sub(r"(?im)^[ \t]*资源\s+mediaId\s*[:：=]?\s*\S+[ \t]*(?:\r?\n|$)", "", text).strip()
+    text = re.sub(r"注意[:：]\s*如需下载使用\s*dws\s+[^\n]+\n?", "", text, flags=re.I).strip()
+    if contacts_map:
+        text = re.sub(r"@([\w.:-]+)", lambda m: "@" + contacts_map.get(m[1], m[1]), text)
+    return text
+
+
+def sender_ids(raw):
+    sender = raw.get("sender")
+    info = sender if isinstance(sender, dict) else {}
+    uid = str(raw.get("senderId") or info.get("senderId") or info.get("userId") or "")
+    oid = str(raw.get("senderOpenDingTalkId") or info.get("openDingTalkId") or "")
+    return uid, oid
+
+
 def normalize(raw, *, cid=None, mid=None, tm=None, kind="unknown", title="", self_name="",
               self_sender_ids=(), contacts_map=None):
     cid = cid or raw.get("openConversationId") or raw.get("conversationId")
@@ -139,30 +156,22 @@ def normalize(raw, *, cid=None, mid=None, tm=None, kind="unknown", title="", sel
     dt = parse_time(raw.get("createTime") or tm or raw.get("time"))
     sender = raw.get("sender")
     info = sender if isinstance(sender, dict) else {}
-    uid = str(raw.get("senderId") or info.get("senderId") or info.get("userId") or "")
-    oid = str(raw.get("senderOpenDingTalkId") or info.get("openDingTalkId") or "")
+    uid, oid = sender_ids(raw)
     mine = bool(({uid, oid} - {""}).intersection(self_sender_ids))
     name = (sender if isinstance(sender, str) else info.get("name") or info.get("nick"))
     name = name or raw.get("senderName") or (self_name if mine else "")
     if isinstance(raw.get("singleChat"), bool):
         kind = "direct" if raw["singleChat"] else "group"
 
-    def clean(value):
-        text = re.sub(r"\[图片消息\]\s*[（(]\s*mediaId\s*=[^)）]*[)）]", "[图片]", _readable(value), flags=re.I)
-        text = re.sub(r"(?im)^\s*资源\s+mediaId\s*[:：=]?\s*\S+\s*$", "", text).strip()
-        if contacts_map:
-            text = re.sub(r"@([\w.:-]+)", lambda m: "@" + contacts_map.get(m[1], m[1]), text)
-        return text
-
-    quote = clean(raw.get("quotedMessage"))
-    forward = clean(raw.get("forwardMessages") or raw.get("forwarded"))
+    quote = clean(raw.get("quotedMessage"), contacts_map)
+    forward = clean(raw.get("forwardMessages") or raw.get("forwarded"), contacts_map)
     typ = str(raw.get("msgType") or raw.get("messageType") or raw.get("type") or "").lower()
     typ = {"picture": "image", "photo": "image", "pic": "image", "voice": "audio",
            "emotion": "sticker", "chatrecord": "forward", "actioncard": "card"}.get(typ, typ)
     if raw.get("isEmotion"):
         typ = "sticker"
     files = _attachments(raw, typ)
-    body = clean(raw.get("text")) or clean(raw.get("content"))
+    body = clean(raw.get("text"), contacts_map) or clean(raw.get("content"), contacts_map)
     if not typ:
         typ = "forward" if forward else files[0]["media_kind"] if files else "text"
     labels = {"audio": "[语音]", "video": "[视频]", "image": "[图片]", "file": "[文件]",
@@ -174,6 +183,7 @@ def normalize(raw, *, cid=None, mid=None, tm=None, kind="unknown", title="", sel
                 sender_id=uid or oid, sender_name=name, is_self=int(mine), msg_type=typ,
                 ts_ms=round(dt.timestamp() * 1000), tm=dt.strftime("%Y-%m-%d %H:%M:%S"), day=dt.date().isoformat(),
                 clean_text=body, quote_text=quote, forward_text=forward, attachments=files,
-                reactions_json=json.dumps(reactions, ensure_ascii=False),
+                has_media=int(bool(files)), has_quote=int(bool(quote)), has_forward=int(bool(forward)),
+                has_reactions=int(bool(reactions)), reactions_json=json.dumps(reactions, ensure_ascii=False),
                 search_tokens=tokenize_cjk("\n".join([body, quote, forward, *(f["file_name"] for f in files)])),
                 sender_tokens=tokenize_cjk(name))

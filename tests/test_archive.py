@@ -111,3 +111,77 @@ def test_config_priority(tmp_path, monkeypatch):
     assert load_config().self_name == "demo"
     with pytest.raises(ValueError):
         load_config(host="0.0.0.0")
+
+
+def test_recompute_dual_ids_contacts_counts_and_direct_peers(legacy):
+    with db.open_rw(legacy.db_path) as conn:
+        db.ensure_schema(conn)
+        for mid, raw in [
+            ("old", {"senderId": "earlier"}),
+            ("other", {"senderId": "u2", "senderOpenDingTalkId": "open-other"}),
+            ("mine", {"sender": {"userId": "u1", "openDingTalkId": "open-me"}}),
+        ]:
+            db.ingest(conn, raw, cid="both", mid=mid, tm="2025-01-01", kind="direct")
+        db.ingest(conn, {"senderId": "open-me"}, cid="only", mid="m", tm="2025-01-01", kind="direct")
+        db.remember(conn, "group", kind="group", peer_id="open-me")
+        db.recompute_self_flags(conn, ["open-me"])
+        assert dict(conn.execute("SELECT cid,peer_id FROM conversations")) == {
+            "c": "", "both": "open-other", "only": "", "group": "open-me"}
+        assert conn.execute("SELECT my_message_count FROM conversations WHERE cid='both'").fetchone()[0] == 1
+        assert conn.execute("SELECT is_self FROM contacts WHERE sender_id='u1'").fetchone()[0] == 1
+        db.recompute_self_flags(conn, ["open-other"])
+        assert dict(conn.execute("SELECT mid,is_self FROM messages WHERE cid='both'")) == {
+            "old": 0, "other": 1, "mine": 0}
+        assert dict(conn.execute("SELECT sender_id,is_self FROM contacts WHERE sender_id IN ('u1','u2')")) == {
+            "u1": 0, "u2": 1}
+        db.recompute_self_flags(conn, [])
+        for table, column in (("messages", "is_self"), ("contacts", "is_self"),
+                              ("conversations", "my_message_count")):
+            assert conn.execute(f"SELECT sum({column}) FROM {table}").fetchone()[0] == 0
+
+
+def test_upgrade_checks_binding_and_sync_lock_before_writing(legacy):
+    with SyncLock(legacy.lock_path):
+        with pytest.raises(ValueError, match="配置与归档绑定身份不一致"):
+            db.upgrade_if_needed(legacy.db_path, "demo:other")
+        with pytest.raises(SyncLockError):
+            db.upgrade_if_needed(legacy.db_path, legacy.bound_profile)
+        with db.open_ro(legacy.db_path) as conn:
+            assert db.needs_upgrade(conn)
+            assert conn.execute("SELECT count(message_id) FROM attachments").fetchone()[0] == 2
+    db.upgrade_if_needed(legacy.db_path)
+    with SyncLock(legacy.lock_path):
+        db.upgrade_if_needed(legacy.db_path, legacy.bound_profile)
+        with pytest.raises(ValueError, match="配置与归档绑定身份不一致"):
+            db.upgrade_if_needed(legacy.db_path, "demo:other")
+
+
+def test_upgrade_idempotent_retains_metadata_and_fts(legacy):
+    with db.open_rw(legacy.db_path) as conn:
+        raw = conn.execute("SELECT id,raw_json FROM messages ORDER BY id").fetchall()
+        for _ in range(2):
+            db.ensure_schema(conn)
+            assert not db.needs_upgrade(conn)
+            assert conn.execute("SELECT id,raw_json FROM messages ORDER BY id").fetchall() == raw
+            assert [tuple(row) for row in conn.execute("""SELECT cid,mid,resource_type,resource_id,file_name,
+                media_kind,status FROM attachments ORDER BY resource_id""")] == [
+                ("c", "m", "mediaId", "a", "sample.png", "image", "pending"),
+                ("c", "m", "fileId", "b", "sample.txt", "file", "pending")]
+            assert [tuple(row) for row in conn.execute("""SELECT has_media,has_quote,has_forward,has_reactions
+                FROM messages ORDER BY id""")] == [(1, 1, 1, 1), (0, 0, 0, 0)]
+            assert tuple(conn.execute("""SELECT message_count,date_count,my_message_count,last_preview,
+                first_time,last_time FROM conversations""").fetchone()) == (
+                2, 2, 0, "最新", "2015-01-01 00:00:00", "2015-01-02 00:00:00")
+            assert db.search_messages(conn, "测试")[0]["id"] == 12
+            assert db.get_stats(conn)["cross_scan"] == 1429286400
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_upgrade_rolls_back_unmatched_attachment(legacy):
+    with db.open_rw(legacy.db_path) as conn:
+        conn.execute("INSERT INTO attachments VALUES (NULL,'fileId','orphan','test.bin','file')")
+        with pytest.raises(ValueError, match="无法关联"):
+            db.ensure_schema(conn)
+        assert db.needs_upgrade(conn)
+        assert conn.execute("SELECT count(message_id),count(*) FROM attachments").fetchone()[:] == (2, 3)
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='old_attachments'").fetchone()

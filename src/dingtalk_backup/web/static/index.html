@@ -2,34 +2,59 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>钉钉 · 本地归档</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="ddb-token" content="__DDB_TOKEN__">
+  <title>钉钉聊天归档</title>
+  <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <header>
-    <strong><span class="logo" aria-hidden="true">▤</span> 聊天归档</strong>
-    <label class="search"><span aria-hidden="true">⌕</span><input type="search" id="query" maxlength="256" placeholder="搜索全部消息" aria-label="搜索全部消息"><kbd>/</kbd></label>
-    <button id="status">归档状态</button><button id="theme" aria-label="切换主题">◐</button>
-  </header>
-  <aside>
-    <div class="bar"><b id="caption">会话</b><small id="count"></small></div>
-    <input type="search" id="filter" placeholder="筛选会话" aria-label="筛选会话">
-    <nav id="list" aria-label="会话或搜索结果"></nav>
+<header class="mast">
+  <h1><span class="brand" data-icon="chats"></span>聊天归档</h1>
+  <button id="theme"></button>
+  <button id="status"><span data-icon="archive"></span><span>归档状态</span></button>
+  <button id="toggle-search" aria-expanded="false" aria-controls="drawer"><span data-icon="search"></span>搜索消息 <kbd>/</kbd></button>
+</header>
+<div class="workspace">
+  <aside class="sidebar" aria-label="会话导航">
+    <div class="side-heading"><h2>会话</h2><span id="conversation-count" class="count"></span></div>
+    <label class="search-field"><span data-icon="search"></span><input id="conversation-q" type="search" placeholder="查找会话名称或备注" aria-label="查找会话"></label>
+    <nav id="tabs" aria-label="会话类别"><button data-kind="all" aria-pressed="true">全部</button><button data-kind="direct">单聊</button><button data-kind="group">群聊</button><button data-kind="pinned">置顶</button></nav>
+    <label class="noise-filter"><input type="checkbox" id="include-noisy" checked>显示降噪群</label>
+    <div id="conversations"></div>
   </aside>
   <main>
-    <div class="bar">
-      <button id="back">‹ 列表</button><h1 id="title">本地归档</h1>
-      <select id="dates" aria-label="按日期定位"><option value="">最新消息</option></select>
+    <div class="heading">
+      <button id="mobile-nav" aria-label="切换会话列表"><span data-icon="menu"></span></button>
+      <div class="identity"><h2 id="title">选择会话</h2>
+        <form id="alias-form" hidden><input id="alias-value" aria-label="会话备注" placeholder="留空可清除备注"><button class="primary">保存</button><button type="button" id="cancel-alias">取消</button></form>
+        <small id="stats"></small>
+      </div>
+      <div class="actions"><button id="pin"></button><button id="alias"><span data-icon="edit"></span>改备注</button><button id="noisy"></button></div>
     </div>
-    <section id="flow" aria-label="聊天记录" tabindex="0">
-      <button id="older" hidden>↑ 更早消息</button>
-      <div id="messages"></div>
-      <button id="newer" hidden>更新消息 ↓</button>
-    </section>
-    <footer><span id="notice" role="status"></span><span>仅本机 · 只读</span></footer>
+    <div class="toolbar">
+      <span data-icon="filter" title="消息筛选"></span>
+      <label><input type="checkbox" id="self">只看我</label><label><input type="checkbox" id="media">仅含附件</label>
+      <div class="dates"><span data-icon="calendar"></span><input type="date" id="day" aria-label="跳转日期"><select id="days" aria-label="活跃日期"><option value="">活跃日期</option></select></div>
+    </div>
+    <div id="timeline" tabindex="0" aria-label="聊天记录">
+      <button id="older" hidden>加载更早消息</button><div id="messages"></div><button id="newer" hidden>加载后续消息</button>
+    </div>
+    <button id="latest" hidden><span data-icon="down"></span>回到最新消息</button>
   </main>
-  <dialog id="modal"><div class="bar"><b>归档状态</b><button id="close">关闭</button></div><dl id="details"></dl></dialog>
-</body>
-</html>
+  <aside id="drawer" hidden aria-labelledby="search-title">
+    <div class="drawer-head"><h2 id="search-title">搜索消息</h2><button id="close-search" aria-label="关闭搜索"><span data-icon="close"></span></button></div>
+    <form id="search-form">
+      <div class="search-line"><input type="search" id="query" required placeholder="输入消息关键词" aria-label="消息关键词"><button class="primary">搜索</button></div>
+      <div class="filter-title"><span data-icon="filter"></span>筛选条件 <span id="filter-count" class="count"></span></div>
+      <div class="filters"><label><input type="checkbox" id="current">仅当前会话</label><label><input type="checkbox" id="search-self">只看我</label><label><input type="checkbox" id="search-media">仅含附件</label><label><input type="checkbox" id="exact">精确连续子串</label><label><input type="checkbox" id="exclude" checked>排除降噪群</label></div>
+      <label class="stack">发送者<select id="sender"><option value="">全部发送者</option></select></label>
+      <div class="range"><label class="stack">起始日期<input type="date" id="start"></label><label class="stack">结束日期<input type="date" id="end"></label></div>
+    </form>
+    <div id="results" aria-live="polite"><p class="empty">输入关键词，查找正文、引用或附件名。</p></div><button id="more-results" hidden>更多结果</button>
+  </aside>
+</div>
+<dialog id="modal" aria-labelledby="modal-title"><div class="drawer-head"><h2 id="modal-title"></h2><button id="close-modal" aria-label="关闭"><span data-icon="close"></span></button></div><div id="modal-body"></div></dialog>
+<div id="notice" role="status"></div>
+</body></html>

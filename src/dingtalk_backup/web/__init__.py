@@ -1,1 +1,1 @@
-"""Read-only local reader."""
+"""Loopback-only archive reader."""

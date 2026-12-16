@@ -58,7 +58,7 @@ def test_managed_reader(panel, monkeypatch):
         conn.request("GET", "/api/health")
         response = conn.getresponse()
         assert response.getheader("X-DDB-Launch-Id") == panel.launch_id
-        assert json.load(response) == dict(ok=True, service="dingtalk_backup",
+        assert json.load(response) == dict(ok=True, status="ok", service="dingtalk_backup",
                                            archive_id=panel.config.archive_id, pid=state.pid)
     finally:
         conn.close()

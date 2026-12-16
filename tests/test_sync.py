@@ -2,12 +2,13 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
 from dingtalk_backup import cli, db, sync
-from dingtalk_backup.config import Config, load_config
+from dingtalk_backup.config import Config, load_config, write_identity
 from dingtalk_backup.dws_client import DWSClient, DwsError, Message, Page
 from dingtalk_backup.normalizer import parse_time
 
@@ -698,7 +699,8 @@ def test_cli_roundtrip(tmp_path, monkeypatch, capsys):
     payload = dict(success=True, paging=dict(sourceExhausted=True, truncated=False, hasMore=False),
                    result=dict(hasMore=False, conversationMessagesList=[
                        dict(openConversationId="demo", messages=[dict(messageId="m", time=STOP, text="示例")])]))
-    run = Mock(side_effect=[auth, auth, proc(payload)])
+    contact = proc({"result": [{"orgEmployeeModel": {"openDingTalkId": "demo-open"}}]})
+    run = Mock(side_effect=[auth, contact, auth, proc(payload)])
     monkeypatch.setattr(subprocess, "run", run)
 
     def command(*args):
@@ -711,4 +713,144 @@ def test_cli_roundtrip(tmp_path, monkeypatch, capsys):
     assert "跨会话" in report.err and not report.out
     assert "示例" in command("search", "示例").out
     assert json.loads(command("stats").out)["messages"] == 1
-    assert run.call_count == 3
+    assert run.call_count == 4
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_self_lookup_init_and_sync(tmp_path, monkeypatch, wrapped):
+    model = {"orgEmployeeModel": {"openDingTalkId": " open-self ", "userId": "123", "orgUserName": "本人"}}
+    contact = proc({"result": [model] if wrapped else model})
+    auth = proc({"data": AUTH | {"user_id": "123"}})
+    run = Mock(side_effect=[auth, contact])
+    monkeypatch.setattr(subprocess, "run", run)
+    client = DWSClient(Config(tmp_path))
+    cfg = sync.run_init(Config(tmp_path), client=client)
+    assert run.call_args.args[0][1:] == ["contact", "user", "get-self", "--format", "json",
+                                        "--profile", cfg.bound_profile]
+    assert (client.employee_user_id, client.employee_name) == ("123", "本人")
+    assert load_config(tmp_path).self_sender_ids == cfg.self_sender_ids == ("123", "open-self")
+    reader = Mock()
+    reader.fetch_list_all.return_value = Page([Message(
+        {"senderOpenDingTalkId": "open-self", "messageId": "m", "time": STOP}, "c")], True)
+    sync.run_sync(cfg, days=1, end=STOP, cross_only=True, client=reader)
+    reader.get_self_open_id.assert_not_called()
+    with db.open_ro(cfg.db_path) as conn:
+        assert json.loads(db.get_meta(conn, "self_sender_ids")) == ["123", "open-self"]
+        assert conn.execute("SELECT is_self FROM messages").fetchone()[0] == 1
+        assert conn.execute("SELECT my_message_count FROM conversations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("payload", [{"error": {"code": "FORBIDDEN"}}, {"result": []},
+                                     {"result": {"orgEmployeeModel": {"openDingTalkId": 7}}}])
+def test_optional_directory_lookup(tmp_path, payload, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=proc(payload)))
+    assert DWSClient(Config(tmp_path, bound_profile=BOUND)).get_self_open_id() == ""
+
+
+@pytest.mark.parametrize("models,expected", [
+    ([{"userId": "other", "openDingTalkId": "wrong"}], ""),
+    ([{"orgUserId": "other", "userId": "123", "openDingTalkId": "wrong"}], ""),
+    ([{"corpId": "other", "openDingTalkId": "wrong"}], ""),
+    ([{"openDingTalkId": "one"}, {"openDingTalkId": "two"}], ""),
+    ([{"corpId": "other", "openDingTalkId": "wrong"},
+      {"corpId": "demo", "orgUserId": 123, "openDingTalkId": " one "},
+      {"openDingTalkId": "one"}], "one"),
+])
+def test_directory_requires_single_matching_identity(tmp_path, monkeypatch, models, expected):
+    client = DWSClient(Config(tmp_path, bound_profile="demo:123"))
+    run = Mock(return_value=proc({"data": {"result": [{"orgEmployeeModel": m} for m in models]}}))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert client.get_self_open_id() == expected
+    assert run.call_args.args[0][-2:] == ["--profile", "demo:123"]
+    if not expected:
+        assert client.employee_user_id == client.employee_name == ""
+
+
+@pytest.mark.parametrize("action", ["init", "sync"])
+def test_discovery_keeps_persisted_identity_despite_environment(archive, monkeypatch, action):
+    cfg, client = archive
+    write_identity(replace(cfg, self_name="人工", self_sender_ids=("demo-user", "manual")))
+    with db.open_rw(cfg.db_path) as conn:
+        conn.execute("UPDATE meta SET value=? WHERE key='self_sender_ids'", (json.dumps(["demo-user", "db-id"]),))
+        conn.execute("UPDATE meta SET value='人工' WHERE key='self_name'")
+    client.get_self_open_id.return_value = "verified"
+    with monkeypatch.context() as env:
+        env.setenv("DDB_SELF_SENDER_IDS", "temporary")
+        env.setenv("DDB_SELF_NAME", "临时")
+        runtime = load_config(cfg.root)
+        assert runtime.self_sender_ids == ("temporary",) and runtime.self_name == "临时"
+        if action == "init":
+            sync.run_init(runtime, client=client)
+        else:
+            client.fetch_list_all.return_value = Page([
+                Message({"senderId": sender, "messageId": sender, "time": STOP}, "c")
+                for sender in ("verified", "temporary")], True)
+            sync.run_sync(runtime, days=1, end=STOP, client=client, cross_only=True)
+    saved = load_config(cfg.root)
+    assert saved.self_sender_ids == ("demo-user", "manual", "db-id", "verified")
+    assert saved.self_name == "人工"
+    with db.open_ro(cfg.db_path) as conn:
+        assert json.loads(db.get_meta(conn, "self_sender_ids")) == list(saved.self_sender_ids)
+        assert db.get_meta(conn, "self_name") == "人工"
+        assert db.get_meta(conn, "self_open_id") == "verified"
+        if action == "sync":
+            for table, name in (("messages", "sender_name"), ("contacts", "display_name")):
+                rows = conn.execute(f"SELECT sender_id,{name},is_self FROM {table}")
+                assert {tuple(row) for row in rows} == {("verified", "人工", 1), ("temporary", "", 0)}
+
+
+@pytest.mark.parametrize("action", ["init", "sync"])
+def test_manual_id_removal_recomputes_with_cached_open_id(archive, action):
+    cfg, client = archive
+    client.get_self_open_id.return_value = "verified"
+    saved = sync.run_init(cfg, client=client, self_sender_ids=("wrong",))
+    with db.open_rw(cfg.db_path) as conn:
+        db.ingest(conn, {"senderId": "wrong"}, cid="c", mid="m", tm=STOP)
+        assert conn.execute("SELECT is_self FROM messages").fetchone()[0] == 1
+    write_identity(replace(saved, self_sender_ids=("demo-user", "verified")))
+    if action == "init":
+        sync.run_init(load_config(cfg.root), client=client)
+    else:
+        sync.run_sync(load_config(cfg.root), days=1, end=STOP, client=client, cross_only=True)
+    with db.open_ro(cfg.db_path) as conn:
+        assert json.loads(db.get_meta(conn, "self_sender_ids")) == ["demo-user", "verified"]
+        assert conn.execute("SELECT is_self FROM messages").fetchone()[0] == 0
+        assert conn.execute("SELECT is_self FROM contacts").fetchone()[0] == 0
+        assert conn.execute("SELECT my_message_count FROM conversations").fetchone()[0] == 0
+
+
+def test_sync_never_uses_self_as_direct_fallback(archive):
+    cfg, client = archive
+    client.fetch_conversation_list.return_value = ([
+        {"conversationId": "c", "singleChat": True, "peerOpenDingTalkId": "demo-user"}], True)
+    sync.run_sync(cfg, days=1, end=STOP, client=client)
+    client.fetch_chat_messages.assert_called_once()
+    assert client.fetch_chat_messages.call_args.kwargs["peer_id"] == ""
+
+
+def test_cli_search_profile_mismatch_keeps_legacy_schema(legacy, monkeypatch, capsys):
+    monkeypatch.setenv("DDB_ROOT", str(legacy.root))
+    monkeypatch.setenv("DDB_BOUND_PROFILE", "demo:other")
+    monkeypatch.setattr(sys, "argv", ["ddb", "search", "测试"])
+    assert cli.main() == 1
+    assert "配置与归档绑定身份不一致" in capsys.readouterr().err
+    with db.open_ro(legacy.db_path) as conn:
+        assert db.needs_upgrade(conn)
+
+
+def test_increment_repairs_self_without_refetching_old_messages(legacy):
+    client = Mock()
+    client.get_self_open_id.return_value = "open-self"
+    client.fetch_list_all.return_value = Page([], True)
+    stats = sync.run_sync(legacy, client=client, end=STOP, cross_only=True)
+    assert stats["messages"] == stats["attachments"] == 2
+    assert stats["cross_floor"] == 1420041600
+    assert client.fetch_list_all.call_args.args[0].startswith("2015-04-")
+    client.get_self_open_id.assert_called_once_with("demo:123")
+    assert load_config(legacy.root).self_sender_ids == ("123", "open-self")
+    with db.open_ro(legacy.db_path) as conn:
+        assert json.loads(db.get_meta(conn, "self_sender_ids")) == ["123", "open-self"]
+        assert tuple(conn.execute("SELECT message_count,my_message_count FROM conversations").fetchone()) == (2, 1)
+        assert [r[0] for r in conn.execute("SELECT is_self FROM messages ORDER BY id")] == [1, 0]
+        assert dict(conn.execute("SELECT sender_id,is_self FROM contacts")) == {"open-self": 1, "peer": 0}
+        assert dict(conn.execute("SELECT resource_id,status FROM attachments")) == {"a": "pending", "b": "pending"}

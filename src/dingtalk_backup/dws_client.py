@@ -1,6 +1,7 @@
-"""Only auth status and read commands. Never echo subprocess output."""
+"""Read-only DWS commands and local resource downloads. Never echo subprocess output."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -93,6 +94,7 @@ class DWSClient:
         if self.bin.lower().endswith((".cmd", ".bat")):
             if any(c in arg for arg in argv[1:] for c in '\r\n"&|<>^%!()'):
                 raise DwsError("unsafe_batch_argument", "批处理参数不安全，请使用 dws.exe")
+        download = args[:2] in (["chat", "+messages-resource-download"], ["chat", "+messages-mget"])
         for attempt in range(3):
             try:
                 result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
@@ -108,11 +110,14 @@ class DWSClient:
                 obj = json.loads(result.stdout or result.stderr)
             except ValueError as exc:
                 raise DwsError("invalid_json") from exc
+            if isinstance(obj, list) and args[:3] == ["contact", "user", "get-self"]:
+                obj = {"result": obj}
             if not isinstance(obj, dict):
                 raise DwsError("invalid_envelope")
             error = obj.get("error")
             has_error = isinstance(error, dict) or bool(error)
             partial = (result.returncode == 7 or obj.get("outcome") == "partial_failure"
+                       or (download and (obj.get("partial") or obj.get("complete") is False))
                        or (result.returncode != 0 and not has_error
                            and any(isinstance(obj.get(k), list) and obj[k]
                                    for k in ("messages", "conversations", "groups"))))
@@ -135,6 +140,14 @@ class DWSClient:
                     and obj.get("success") is not False and obj.get("ok") is not False
                     and obj.get("outcome") not in ("error", "failure")):
                 return obj, False
+            if download:
+                if allow_partial and partial:
+                    return obj, True
+                for payload in reversed(payloads):
+                    code = payload.get("code") or payload.get("errorCode") or payload.get("error_code")
+                    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", code):
+                        raise DwsError(code)
+                raise DwsError("download_failed")
             if retry and attempt < 2:
                 time.sleep((2, 5)[attempt])
                 continue
@@ -148,6 +161,50 @@ class DWSClient:
                     return obj, False
                 raise DwsError("profile_unauthenticated", "无法确认登录状态，请先执行 dws auth login")
             raise DwsError("partial_failure" if partial else f"dws_exit_{result.returncode}")
+
+    def call(self, args):
+        partial_ledger = args[:2] == ["chat", "+messages-mget"] and "--download-resources" in args
+        if not partial_ledger and args[:2] != ["chat", "+messages-resource-download"]:
+            raise ValueError("仅支持附件下载命令")
+        obj, partial = self._request(args, allow_partial=partial_ledger)
+        return obj | {"partial": True} if partial else obj
+
+    def get_self_open_id(self, profile=None):
+        self.employee_user_id = self.employee_name = ""
+        profile = profile or self.profile
+        corp, _, user = profile.partition(":")
+        if not corp or not user or ":" in user:
+            return ""
+
+        def employees(value):
+            if isinstance(value, list):
+                for item in value:
+                    yield from employees(item)
+            elif isinstance(value, dict):
+                if any(key in value and str(value[key]) != expected for key, expected in (
+                        ("userId", user), ("orgUserId", user), ("corpId", corp))):
+                    return
+                if "openDingTalkId" in value:
+                    yield value
+                for key in ("result", "data", "orgEmployeeModel"):
+                    if key in value:
+                        yield from employees(value[key])
+
+        try:
+            obj, _ = self._request(["contact", "user", "get-self"], profile=profile)
+        except DwsError:
+            return ""
+        candidates = {}
+        for employee in employees(obj):
+            oid = employee.get("openDingTalkId")
+            if isinstance(oid, str) and oid.strip():
+                candidates.setdefault(oid.strip(), employee)
+        if len(candidates) != 1:
+            return ""
+        oid, employee = candidates.popitem()
+        self.employee_user_id = str(employee.get("userId") or employee.get("orgUserId") or "")
+        self.employee_name = str(employee.get("orgUserName") or "")
+        return oid
 
     def get_auth_status(self, profile=None):
         obj, _ = self._request(["auth", "status"], profile=profile)

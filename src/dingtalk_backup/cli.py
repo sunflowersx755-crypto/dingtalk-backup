@@ -11,7 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .config import load_config
-from .db import get_stats, open_ro, search_messages
+from .db import get_stats, open_ro, search_messages, upgrade_if_needed
 from .sync import run_init, run_sync
 
 
@@ -99,9 +99,16 @@ def main():
     search.add_argument("query")
     search.add_argument("--cid")
     search.add_argument("--limit", type=int, default=30)
+    media = commands.add_parser("media", help="按需拉取附件到本地")
+    selection = media.add_mutually_exclusive_group()
+    selection.add_argument("--attachment-id", type=int)
+    selection.add_argument("--cid")
+    selection.add_argument("--days", type=int)
+    media.add_argument("--limit", type=int, default=50)
+    media.add_argument("--include-stickers", action="store_true")
     commands.add_parser("stats", help="显示归档统计")
     commands.add_parser("gui", help="打开桌面控制面板")
-    serve = commands.add_parser("serve", help="打开本机只读服务")
+    serve = commands.add_parser("serve", help="打开本机阅读器")
     serve.add_argument("--host", choices=["127.0.0.1", "localhost", "::1"])
     serve.add_argument("--port", type=int)
     args = parser.parse_args()
@@ -115,6 +122,11 @@ def main():
             run_sync(config, days=args.days, since=args.since, full=args.full, end=args.end,
                      reconcile_limit=args.reconcile_limit, cross_only=args.cross_only,
                      progress=lambda line: print(line, file=sys.stderr, flush=True))
+        elif args.command == "media":
+            from .media import run_media
+            report = run_media(config, attachment_id=args.attachment_id, cid=args.cid, days=args.days,
+                               limit=args.limit, include_stickers=args.include_stickers)
+            print(json.dumps(report["counts"], ensure_ascii=False))
         elif args.command == "gui":
             from . import gui
             return gui.main(config)
@@ -130,6 +142,8 @@ def main():
                 host = "::1" if config.host == "::1" else "127.0.0.1"
                 uvicorn.run(app, host=host, port=config.port, access_log=False, proxy_headers=False)
         else:
+            if args.command == "search":
+                upgrade_if_needed(config.db_path, config.bound_profile)
             with open_ro(config.db_path) as conn:
                 if args.command == "stats":
                     print(json.dumps(get_stats(conn), ensure_ascii=False, indent=2))

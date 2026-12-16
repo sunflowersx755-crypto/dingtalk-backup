@@ -1,11 +1,13 @@
 """Archive complete slices and their contiguous watermarks in one transaction."""
+import json
+import os
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from time import time_ns
 
 from . import db
-from .config import write_identity
+from .config import read_settings, write_identity
 from .dws_client import DWSClient, DwsError
 from .lock import SyncLock
 from .normalizer import SHANGHAI, parse_time
@@ -19,6 +21,36 @@ MAX_PAGES = 100
 _FAILURES = (RuntimeError, ValueError, TypeError, KeyError, OverflowError, OSError)
 
 
+def _self_open_id(client, bound):
+    try:
+        value = client.get_self_open_id(bound)
+        return value.strip() if isinstance(value, str) else ""
+    except Exception:
+        # Directory access is optional and must not block chat archival.
+        return ""
+
+
+def _persisted_identity(conn, config, discovered):
+    settings = read_settings(config.root)
+    previous = json.loads(db.get_meta(conn, "self_sender_ids", "[]")) if conn else []
+    name = db.get_meta(conn, "self_name") if conn else ""
+    ids = previous
+    if conn is None:
+        # A new archive can also be initialized directly from a Config.
+        if "DDB_SELF_SENDER_IDS" not in os.environ:
+            ids = config.self_sender_ids
+        if "DDB_SELF_NAME" not in os.environ:
+            name = config.self_name
+    ids = settings.get("self_sender_ids", ids)
+    if isinstance(ids, str):
+        ids = [item.strip() for item in ids.split(",")]
+    # Merge both stores on discovery. On later runs an edited TOML list can remove IDs.
+    if discovered:
+        ids = [*ids, *previous, discovered]
+    ids = tuple(dict.fromkeys(str(i) for i in ids if i))
+    return replace(config, self_name=settings.get("self_name", name), self_sender_ids=ids), previous
+
+
 def run_init(config, *, profile=None, self_name=None, self_sender_ids=(), client=None):
     client = client or DWSClient(config)
     status = client.get_auth_status(profile)
@@ -30,12 +62,22 @@ def run_init(config, *, profile=None, self_name=None, self_sender_ids=(), client
     bound = f"{corp}:{user}"
     if config.bound_profile and config.bound_profile != bound:
         raise ValueError("配置已绑定其他账号，拒绝覆盖")
-    ids = dict.fromkeys(str(i) for i in (user, *config.self_sender_ids, *self_sender_ids) if i)
-    name = self_name if self_name is not None else config.self_name or status.get("user_name", "")
-    config = replace(config, bound_profile=bound, self_name=name, self_sender_ids=tuple(ids))
+    open_id = _self_open_id(client, bound)
     with SyncLock(config.lock_path):
         with db.open_rw(config.db_path) as conn:
+            existing = conn if conn.execute("PRAGMA table_info(meta)").fetchone() else None
+            known = db.get_meta(conn, "self_open_id") if existing else ""
+            saved, previous = _persisted_identity(existing, config, open_id if open_id != known else "")
+            ids = dict.fromkeys(str(i) for i in (user, *saved.self_sender_ids, *self_sender_ids, open_id) if i)
+            name = self_name if self_name is not None else saved.self_name or status.get("user_name", "")
+            config = replace(saved, bound_profile=bound, self_name=name, self_sender_ids=tuple(ids))
             db.init_schema(conn, config)
+            if open_id:
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('self_open_id',?)", (open_id,))
+            elif known and known not in ids:
+                conn.execute("DELETE FROM meta WHERE key='self_open_id'")
+            if set(previous) != set(ids) or (open_id and open_id != known):
+                db.recompute_self_flags(conn, config.self_sender_ids)
         write_identity(config)
     return config
 
@@ -79,7 +121,8 @@ def _check_range(floor, scan, target, stop):
         raise ValueError("同步范围与已有水位不连续，请直接运行 ddb sync 衔接增量或调整范围")
 
 
-def _scan(conn, client, config, target, stop, run_id, progress, conversation=None, active=None):
+def _scan(conn, client, config, target, stop, run_id, progress, conversation=None, active=None,
+          runtime_ids=()):
     """Use second boundaries. Adjacent requests share the boundary, deduped by cid/mid."""
     if conversation:
         cid = conversation["cid"]
@@ -96,8 +139,11 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
 
     def fetch(a, b, cursor="0"):
         if conversation:
+            peer = conversation["peer_id"]
+            if peer in config.self_sender_ids or peer in runtime_ids:
+                peer = ""
             return client.fetch_chat_messages(cid, _dt(a).isoformat(), _dt(b).isoformat(),
-                                              kind=conversation["kind"], peer_id=conversation["peer_id"],
+                                              kind=conversation["kind"], peer_id=peer,
                                               title=conversation["title"])
         return client.fetch_list_all(_dt(a).strftime("%Y-%m-%d %H:%M:%S"),
                                      _dt(b).strftime("%Y-%m-%d %H:%M:%S"), cursor=cursor)
@@ -132,12 +178,13 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
         seen = {"0"}
         with conn:
             count = 0
+            touched = set()
             while True:
                 for msg in page.messages:
                     if conversation and msg.cid != cid:
                         raise DwsError("unexpected_conversation")
                     db.ingest(conn, msg.raw, cid=msg.cid, title=msg.title, kind=msg.kind,
-                              detailed=bool(conversation), identity=identity)
+                              detailed=bool(conversation), identity=identity, touched=touched)
                     if active is not None:
                         active.add(msg.cid)
                     count += 1
@@ -148,6 +195,7 @@ def _scan(conn, client, config, target, stop, run_id, progress, conversation=Non
                     raise DwsError("cursor_not_exhausted")
                 seen.add(cursor)
                 page = fetch(a, b, cursor)
+            db.refresh_conversations(conn, touched)
             if probing:
                 probe_read = True
             else:
@@ -297,12 +345,26 @@ def run_sync(config, *, days=None, since=None, full=False, end=None, reconcile_l
                 cross_target = max(int(HISTORY_START.timestamp()), reference - OVERLAP)
         client.verify_profile(config.bound_profile)
         with conn:
-            db.ensure_gap_end(conn)
+            db.ensure_schema(conn)
+        known = db.get_meta(conn, "self_open_id")
+        discovered = "" if known else _self_open_id(client, config.bound_profile)
+        saved, previous = _persisted_identity(conn, config, discovered)
+        ids = saved.self_sender_ids
+        with conn:
+            if discovered or set(previous) != set(ids):
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('self_sender_ids',?)", (json.dumps(ids),))
+                db.recompute_self_flags(conn, ids)
+                if discovered:
+                    conn.execute("INSERT OR REPLACE INTO meta VALUES ('self_open_id',?)", (discovered,))
+                    write_identity(saved)
+                elif known and known not in ids:
+                    conn.execute("DELETE FROM meta WHERE key='self_open_id'")
             run_id = conn.execute("INSERT INTO sync_runs DEFAULT VALUES").lastrowid
+        # Archive projections use the saved identity. Also exclude runtime IDs from peer fallback.
         try:
             active = set() if reconcile_limit > 0 and not cross_only else None
             try:
-                _scan(conn, client, config, cross_target, stop, run_id, progress, active=active)
+                _scan(conn, client, saved, cross_target, stop, run_id, progress, active=active)
             except DwsError as exc:
                 if cross_only or exc.code != "search_entitlement_required":
                     raise
@@ -330,7 +392,8 @@ def run_sync(config, *, days=None, since=None, full=False, end=None, reconcile_l
                     start = target
                     if start is None and _watermark(conn, "conv:" + cid) is None:
                         start = cross_target if cross_target is not None else recent
-                    if not _scan(conn, client, config, start, stop, run_id, progress, conv):
+                    if not _scan(conn, client, saved, start, stop, run_id, progress, conv,
+                                 runtime_ids=config.self_sender_ids):
                         progress(f"会话 {i} 未完成，已记录缺口")
         finally:
             with conn:

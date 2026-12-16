@@ -33,8 +33,22 @@ class Config:
             raise ValueError("self_sender_ids 必须是数组")
 
     @property
+    def data_dir(self):
+        return self.root / "data"
+
+    @property
     def db_path(self):
-        return self.root / "data" / "archive.sqlite"
+        return self.data_dir / "archive.sqlite"
+
+    def for_archive(self):
+        from . import db
+
+        if not self.db_path.is_file():
+            raise ValueError("请先运行 ddb init")
+        with db.open_ro(self.db_path) as conn:
+            if not self.bound_profile or db.get_meta(conn, "bound_profile") != self.bound_profile:
+                raise ValueError("配置 profile 与归档绑定身份不一致")
+        return self
 
     @property
     def archive_id(self):
